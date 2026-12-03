@@ -168,9 +168,20 @@ jobs:
           ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
         run: |
-          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Starter.xcarchive" -exportPath "$RUNNER_TEMP/export" \
-            -exportOptionsPlist Apple/Config/ExportOptions.plist -allowProvisioningUpdates \
-            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID"
+          set -o pipefail
+          for attempt in 1 2; do
+            rm -rf "$RUNNER_TEMP/export"
+            if xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Starter.xcarchive" -exportPath "$RUNNER_TEMP/export" \
+              -exportOptionsPlist Apple/Config/ExportOptions.plist -allowProvisioningUpdates \
+              -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" \
+              2>&1 | tee "$RUNNER_TEMP/export.log"; then
+              break
+            fi
+            if [[ $attempt == 2 ]] || ! grep -q 'The network connection was lost' "$RUNNER_TEMP/export.log"; then
+              exit 1
+            fi
+            echo "::warning::Apple's signing service dropped the connection; exporting once more."
+          done
           unzip -q "$RUNNER_TEMP/export/Starter.ipa" -d "$RUNNER_TEMP/check"
           scripts/sign-bundles check "$RUNNER_TEMP/check/Payload/Starter.app"
 
