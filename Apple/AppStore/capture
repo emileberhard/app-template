@@ -8,6 +8,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -33,6 +34,13 @@ STATUS_BAR = ["--time", datetime(2007, 1, 9, 9, 41).astimezone().isoformat(times
 
 def run(*args, timeout=None):
     return subprocess.run([str(arg) for arg in args], check=True, text=True, capture_output=True, timeout=timeout).stdout.strip()
+
+
+def attempt(*args):
+    try:
+        subprocess.run([str(arg) for arg in args], capture_output=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        print(f"{' '.join(map(str, args))} did not finish within 5 seconds", file=sys.stderr, flush=True)
 
 
 def cancel(signum, frame):
@@ -100,20 +108,15 @@ def capture(udid, bundle, output, screens, appearance, timeout):
     except subprocess.TimeoutExpired:
         expired = True
     finally:
-        try:
-            if expired or app is None or app.poll() != 0 or not (output / "manifest.json").exists():
+        if expired or app is None or app.poll() != 0 or not (output / "manifest.json").exists():
+            attempt("xcrun", "simctl", "terminate", udid, bundle)
+            if app is not None and app.poll() is None:
+                app.terminate()
                 try:
-                    subprocess.run(["xcrun", "simctl", "terminate", udid, bundle], capture_output=True, timeout=5)
-                finally:
-                    if app is not None and app.poll() is None:
-                        app.terminate()
-                        try:
-                            app.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            app.kill()
-                            app.wait(timeout=5)
-        finally:
-            subprocess.run(["xcrun", "simctl", "status_bar", udid, "clear"], capture_output=True, timeout=5)
+                    app.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    app.kill()
+                    app.wait()
     manifest = output / "manifest.json"
     if expired or app is None or app.returncode != 0 or not manifest.exists():
         reason = f"exceeded the {timeout}-second deadline" if expired else "exited before finishing"
@@ -122,14 +125,15 @@ def capture(udid, bundle, output, screens, appearance, timeout):
 
 
 @contextmanager
-def simulator_appearance(udid, appearance):
+def preview_state(udid, appearance):
     previous = run("xcrun", "simctl", "ui", udid, "appearance")
     if previous not in ("light", "dark"):
         raise RuntimeError(f"Could not read simulator appearance: {previous}")
-    run("xcrun", "simctl", "ui", udid, "appearance", appearance)
     try:
+        run("xcrun", "simctl", "ui", udid, "appearance", appearance)
         yield
     finally:
+        attempt("xcrun", "simctl", "status_bar", udid, "clear")
         run("xcrun", "simctl", "ui", udid, "appearance", previous)
 
 
@@ -173,7 +177,7 @@ def previews(screens, appearance, device):
     built = time.monotonic()
     with warm_simulator(PREVIEW_DEVICES[device]) as udid:
         run("xcrun", "simctl", "install", udid, APP)
-        with simulator_appearance(udid, appearance):
+        with preview_state(udid, appearance):
             ids = capture(udid, bundle, PREVIEWS, screens, appearance=appearance, timeout=90)
     print(json.dumps({
         "sheet": str(PREVIEWS / "sheet.jpg"),
@@ -207,8 +211,8 @@ def app_store():
             installing = time.monotonic()
             run("xcrun", "simctl", "install", udid, APP)
             capturing = time.monotonic()
-            with simulator_appearance(udid, "light"):
-                capture(udid, bundle, ROOT / ".local/screenshot-captures" / display, APP_STORE_SCREENS, appearance="light", timeout=300)
+            run("xcrun", "simctl", "ui", udid, "appearance", "light")
+            capture(udid, bundle, ROOT / ".local/screenshot-captures" / display, APP_STORE_SCREENS, appearance="light", timeout=300)
             seconds[display] = {"boot": round(installing - booting, 1), "install": round(capturing - installing, 1),
                                 "capture": round(time.monotonic() - capturing, 1)}
         finally:

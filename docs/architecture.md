@@ -110,16 +110,12 @@
   `testflight` for the length of a capture.
 - **One fresh simulator at a time.** `capture app-store` builds, then
   creates, boots, installs and captures each display in turn, and prints each
-  phase's seconds. On the 3-core hosted runner nearly all of a capture is the
-  new simulator settling after its first boot. In a serial run of
-  December 2026 the build took 38 s; each display spent 74 to 124 s booting,
-  137 to 174 s in its first install and 60 to 350 s setting its appearance,
-  against 8 to 21 s from launch to exit. Overlapping did not help: booting the
-  simulators beside the build starved the build to 1214 s, and capturing both
-  displays at once after the build hit the 300-second capture deadline twice.
-  In one of those runs the appearance round trip was skipped, since fresh
-  simulators start light; that moved the settling inside the deadline. The runner image's preinstalled
-  simulators have never booted, so cloning them saves nothing.
+  phase's seconds. On hosted runners nearly all of a capture is the new
+  simulator settling after its first boot. Booting beside the build starved
+  the build, and capturing both displays at once exceeded the capture
+  deadline. Setting the appearance before the deadline starts waits out the
+  settling, so it stays. Deleting the simulator discards its appearance and
+  status bar, so only the shared preview simulator restores them.
 - **Freshness from the incremental build.** Every round runs `xcodebuild`
   instead of skipping it on a hash of chosen source files. Such a stamp misses
   inputs it does not list, such as the package lock, assets and the Xcode
