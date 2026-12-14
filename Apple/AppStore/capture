@@ -195,28 +195,37 @@ def stop():
 
 
 def app_store():
+    started = time.monotonic()
     runtime = latest_runtime(list(APP_STORE_DISPLAYS.values()))
     bundle = build()
+    seconds = {"build": round(time.monotonic() - started, 1)}
     for display, device in APP_STORE_DISPLAYS.items():
         udid = run("xcrun", "simctl", "create", "Starter Screenshots", device, runtime)
         try:
+            booting = time.monotonic()
             run("xcrun", "simctl", "bootstatus", udid, "-b")
+            installing = time.monotonic()
             run("xcrun", "simctl", "install", udid, APP)
+            capturing = time.monotonic()
             with simulator_appearance(udid, "light"):
                 capture(udid, bundle, ROOT / ".local/screenshot-captures" / display, APP_STORE_SCREENS, appearance="light", timeout=300)
+            seconds[display] = {"boot": round(installing - booting, 1), "install": round(capturing - installing, 1),
+                                "capture": round(time.monotonic() - capturing, 1)}
         finally:
-            subprocess.run(["xcrun", "simctl", "shutdown", udid], capture_output=True)
             deletion = subprocess.run(["xcrun", "simctl", "delete", udid], capture_output=True)
             if deletion.returncode:
                 raise RuntimeError(f"Could not delete screenshot simulator {udid}: {deletion.stderr.decode()}")
+    slides = []
     for display in APP_STORE_DISPLAYS:
-        slides = ROOT / ".local/screenshots" / display
-        shutil.rmtree(slides, ignore_errors=True)
-        slides.mkdir(parents=True)
+        directory = ROOT / ".local/screenshots" / display
+        shutil.rmtree(directory, ignore_errors=True)
+        directory.mkdir(parents=True)
         for position, screen in enumerate(APP_STORE_SCREENS, start=1):
-            slide = slides / f"{position:02}-{screen}.png"
+            slide = directory / f"{position:02}-{screen}.png"
             shutil.copyfile(ROOT / ".local/screenshot-captures" / display / f"{screen}.png", slide)
-            print(slide, flush=True)
+            slides.append(str(slide))
+    seconds["total"] = round(time.monotonic() - started, 1)
+    print(json.dumps({"slides": slides, "seconds": seconds}, indent=2))
 
 
 def main():

@@ -38,7 +38,7 @@ this file true as the app grows.
 | `just` | List the recipes |
 | `just test` | Test Core |
 | `just build` | Compile the app for iOS without signing |
-| `just screenshots` | Capture the App Store screenshots into `.local/screenshots/` |
+| `just screenshots` | Capture the App Store screenshots into `.local/screenshots/` and print JSON naming them with each phase's seconds |
 | `just ui-previews [--appearance light|dark] [--device iphone|ipad] [screen…]` | Render the app's screens, all by default, into `.local/ui-previews/` |
 | `just ui-previews-stop` | Shut down the warm simulators when the UI work ends |
 
