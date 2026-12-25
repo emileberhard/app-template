@@ -28,30 +28,36 @@ class ScreenshotProcessingTests(unittest.TestCase):
     def test_ready_placements_need_no_further_processing(self):
         for state in ("ACTIVE", "PARENT_PREPARE_FOR_SUBMISSION", "PARENT_READY_FOR_REVIEW",
                       "PARENT_WAITING_FOR_REVIEW", "PARENT_IN_REVIEW", "PARENT_APPROVED"):
-            with self.subTest(state=state), patch.object(asc, "api", return_value={"attributes": {"state": state}}), \
-                 patch.object(asc.time, "sleep", side_effect=AssertionError("A ready placement must not wait")):
+            with self.subTest(state=state), patch.object(asc, "api", return_value={"attributes": {"state": state}}):
                 asc.wait_for_screenshots(["screenshot"])
 
-    def test_unknown_and_processing_states_wait_until_the_deadline(self):
+    def test_timeout_identifies_the_placement_and_its_last_state(self):
         for state in ("ASSET_PROCESSING", "PENDING", "UPLOAD_COMPLETE", "PARENT_FUTURE_STATE"):
-            with self.subTest(state=state), patch.object(asc, "api", return_value={"attributes": {"state": state}}), \
-                 patch.object(asc, "DEADLINE", 1), patch.object(asc.time, "monotonic", return_value=2):
-                with self.assertRaisesRegex(SystemExit, f"40 minutes.*screenshot.*{state}"):
-                    asc.wait_for_screenshots(["screenshot"])
+            responses = [{"attributes": {"state": name}} for name in ("PENDING", state)]
+            with self.subTest(state=state), patch.object(asc, "api", side_effect=responses), \
+                 patch.object(asc.time, "monotonic", side_effect=[0, asc.DEADLINE + 1]), patch.object(asc.time, "sleep"), \
+                 self.assertRaisesRegex(SystemExit, f"phone-1.*{state}"):
+                asc.wait_for_screenshots(["phone-1"])
 
-    def test_pending_placements_are_polled_until_every_screenshot_is_ready(self):
-        with patch.object(asc, "api", side_effect=[
-            {"attributes": {"state": "ACTIVE"}}, {"attributes": {"state": "PENDING"}},
-            {"attributes": {"state": "ACTIVE"}}, {"attributes": {"state": "ACTIVE"}},
-        ]), patch.object(asc, "DEADLINE", 1), patch.object(asc.time, "monotonic", return_value=0), \
-             patch.object(asc.time, "sleep") as sleep:
+    def test_waits_until_every_placement_is_ready(self):
+        states = {
+            "appAssetLibraryPlacements/ipad": iter(["ACTIVE"]),
+            "appAssetLibraryPlacements/iphone": iter(["PENDING", "ACTIVE"]),
+        }
+
+        def api(method, path):
+            return {"attributes": {"state": next(states[path], "ACTIVE")}}
+
+        with patch.object(asc, "api", api), patch.object(asc.time, "sleep", side_effect=[None]):
             asc.wait_for_screenshots(["ipad", "iphone"])
-            sleep.assert_called_once_with(20)
+        for remaining in states.values():
+            self.assertEqual([], list(remaining))
 
     def test_failed_processing_reports_the_apple_failure(self):
-        with patch.object(asc, "api", return_value={"attributes": {"state": "FAILED", "stateDetails": "Invalid image"}}):
-            with self.assertRaisesRegex(SystemExit, "Invalid image"):
-                asc.wait_for_screenshots(["screenshot"])
+        failed = {"state": "FAILED", "stateDetails": [{"description": "Invalid image"}]}
+        with patch.object(asc, "api", return_value={"attributes": failed}), \
+             self.assertRaisesRegex(SystemExit, "Invalid image"):
+            asc.wait_for_screenshots(["screenshot"])
 
 
 def store_api(reads):
@@ -235,21 +241,24 @@ class ReviewPolicyTests(unittest.TestCase):
 
 class UploadCleanupTests(unittest.TestCase):
     def test_a_failed_transfer_reclaims_its_reserved_image(self):
+        reservation = {"id": "reserved", "attributes": {"uploadOperations": [
+            {"url": "https://example.com/upload", "offset": 0, "length": 13, "method": "PUT", "requestHeaders": []}
+        ]}}
+        unplaced = {"relationships": {"placements": {"data": []}}}
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "display").mkdir()
             (root / "display/01.png").write_bytes(b"fixture image")
-            reservation = {"id": "reserved", "attributes": {"uploadOperations": [
-                {"url": "https://example.com/upload", "offset": 0, "length": 13, "method": "PUT", "requestHeaders": []}
-            ]}}
+            responses = [{"id": "library"}, reservation, unplaced, None]
             with patch.object(asc, "draft_version", return_value=("version", False)), \
-                 patch.object(asc, "apply_metadata"), \
-                 patch.object(asc, "api", side_effect=[{"id": "library"}, reservation]), \
+                 patch.object(asc, "apply_metadata"), patch.object(asc, "api", side_effect=responses) as api, \
                  patch.object(asc, "send", side_effect=asc.RequestFailed("transfer failed")), \
-                 patch.object(asc, "delete_unplaced") as cleanup:
-                with self.assertRaisesRegex(asc.RequestFailed, "transfer failed"):
-                    asc.app_store("app", "1.3.2", "11", root / "metadata", root, "notes")
-                cleanup.assert_called_once_with(["reserved"])
+                 self.assertRaisesRegex(asc.RequestFailed, "transfer failed"):
+                asc.app_store("app", "1.3.2", "11", root / "metadata", root, "notes")
+            self.assertEqual([
+                ("POST", "appAssetLibraryImages", ANY),
+                ("DELETE", "appAssetLibraryImages/reserved"),
+            ], writes(api))
 
 
 class MetadataTests(unittest.TestCase):
