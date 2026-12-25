@@ -8,7 +8,7 @@ from http.client import HTTPMessage
 from importlib.machinery import ModuleSpec, SourceFileLoader
 from importlib.util import module_from_spec
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 loader = SourceFileLoader("app_store_connect", str(Path(__file__).resolve().parents[1] / "app-store-connect"))
 asc = module_from_spec(ModuleSpec(loader.name, loader))
@@ -52,6 +52,18 @@ class ScreenshotProcessingTests(unittest.TestCase):
         with patch.object(asc, "api", return_value={"attributes": {"state": "FAILED", "stateDetails": "Invalid image"}}):
             with self.assertRaisesRegex(SystemExit, "Invalid image"):
                 asc.wait_for_screenshots(["screenshot"])
+
+
+def store_api(reads):
+    def api(method, path, data=None, **params):
+        if method == "GET":
+            return reads[path]
+
+    return patch.object(asc, "api", side_effect=api)
+
+
+def writes(api):
+    return [call.args for call in api.call_args_list if call.args[0] != "GET"]
 
 
 class BuildIdentityTests(unittest.TestCase):
@@ -121,6 +133,7 @@ class UploadFenceTests(unittest.TestCase):
                 asc.reserve_build("app", "1.3.2", "12", fenced=True)
             reserve.assert_not_called()
 
+
 def submission(identifier, version, state):
     return {"id": identifier, "attributes": {"state": state},
             "relationships": {"appStoreVersionForReview": {"data": version and {"type": "appStoreVersions", "id": version}}}}
@@ -134,152 +147,101 @@ def item(identifier, version, state):
 LIVE = {"id": "live", "attributes": {"appVersionState": "READY_FOR_DISTRIBUTION", "versionString": "0.9.0"}}
 
 
+def draft(version, state):
+    return {"id": "draft", "attributes": {"versionString": version, "appVersionState": state}}
+
+
 class ReviewPolicyTests(unittest.TestCase):
-    def test_a_rerun_leaves_its_own_version_in_review(self):
-        with patch.object(asc, "api", return_value=[{"id": "review", "attributes": {
-            "appVersionState": "WAITING_FOR_REVIEW", "versionString": "0.14.3"
-        }}, LIVE]) as api:
-            self.assertEqual((None, True), asc.draft_version("app", "0.14.3"))
-            self.assertEqual(["GET"], [call.args[0] for call in api.call_args_list])
+    def test_versions_in_review_are_left_untouched(self):
+        for state, tag, released in (
+            ("WAITING_FOR_REVIEW", "1.0.0", True),
+            ("IN_REVIEW", "1.0.1", True),
+            ("IN_REVIEW", "1.0.1", False),
+        ):
+            versions = [draft("1.0.0", state)]
+            if released:
+                versions.append(LIVE)
+            with self.subTest(state=state, tag=tag, released=released), store_api({"apps/app/appStoreVersions": versions}) as api:
+                self.assertEqual((None, released), asc.draft_version("app", tag))
+                self.assertEqual([], writes(api))
 
-    def test_a_newer_tag_leaves_an_earlier_version_in_review_untouched(self):
-        def api(method, path, data=None, **params):
-            if method != "GET":
-                raise AssertionError(f"{method} {path}")
-            if path == "apps/app/appStoreVersions":
-                return [{"id": "review", "attributes": {"appVersionState": "IN_REVIEW", "versionString": "0.10.0"}}, LIVE]
-
-        with patch.object(asc, "api", side_effect=api):
-            self.assertEqual((None, True), asc.draft_version("app", "0.14.3"))
-
-    def test_a_first_release_in_review_is_left_alone(self):
-        with patch.object(asc, "api", return_value=[{"id": "review", "attributes": {
-            "appVersionState": "IN_REVIEW", "versionString": "1.0.0"
-        }}]) as api:
-            self.assertEqual((None, False), asc.draft_version("app", "1.0.1"))
-            self.assertEqual(["GET"], [call.args[0] for call in api.call_args_list])
-
-    def test_a_newer_tag_deletes_its_versions_item_from_an_unsubmitted_draft(self):
-        writes = []
+    def test_a_new_tag_only_removes_its_own_item_before_updating_the_draft(self):
+        removed = {"type": "reviewSubmissionItems", "id": "ours", "attributes": {"removed": True}}
+        update = {"versionString": "1.1.0", "releaseType": "MANUAL"}
 
         def api(method, path, data=None, **params):
+            if method == "PATCH" and path == "appStoreVersions/draft":
+                self.assertEqual([], list(states))
+                return {"attributes": update}
             if method != "GET":
-                writes.append((method, path))
-            if path == "reviewSubmissions":
-                return [submission("draft", "review", "READY_FOR_REVIEW")]
-            if path == "reviewSubmissions/draft/items":
-                return [item("event", "other", "READY_FOR_REVIEW"), item("ours", "review", "READY_FOR_REVIEW")]
-            if path == "appStoreVersions/review":
-                return {"attributes": {"appVersionState": "PREPARE_FOR_SUBMISSION"}}
-
-        with patch.object(asc, "api", side_effect=api):
-            asc.withdraw("app", "review", "0.10.0")
-        self.assertEqual([("DELETE", "reviewSubmissionItems/ours")], writes)
-
-    def test_a_rerun_waits_for_a_cancellation_already_underway(self):
-        states = iter(["IN_REVIEW", "DEVELOPER_REJECTED"])
-        writes = []
-
-        def api(method, path, data=None, **params):
-            if method != "GET":
-                writes.append(path)
-            if path == "reviewSubmissions":
-                return [submission("target", "review", "CANCELING")]
-            if path == "appStoreVersions/review":
+                return
+            if path == "appStoreVersions/draft":
                 return {"attributes": {"appVersionState": next(states)}}
+            return reads[path]
 
-        with patch.object(asc, "api", side_effect=api), patch.object(asc.time, "sleep"):
-            asc.withdraw("app", "review", "0.10.0")
-        self.assertEqual([], writes)
+        for state, version_states, expected in (
+            ("READY_FOR_REVIEW", ["PREPARE_FOR_SUBMISSION"], [("DELETE", "reviewSubmissionItems/ours")]),
+            ("UNRESOLVED_ISSUES", ["DEVELOPER_REJECTED"], [("PATCH", "reviewSubmissionItems/ours", removed)]),
+            ("CANCELING", ["IN_REVIEW", "DEVELOPER_REJECTED"], []),
+        ):
+            states = iter(version_states)
+            reads = {
+                "apps/app/appStoreVersions": [draft("1.0.0", "READY_FOR_REVIEW"), LIVE],
+                "reviewSubmissions": [submission("review", "draft", state)],
+                "reviewSubmissions/review/items": [item("other", "event", "READY_FOR_REVIEW"), item("ours", "draft", "READY_FOR_REVIEW")],
+            }
+            with self.subTest(state=state), patch.object(asc, "api", side_effect=api) as requests, patch.object(asc.time, "sleep"):
+                self.assertEqual(("draft", True), asc.draft_version("app", "1.1.0"))
+                self.assertEqual(expected + [("PATCH", "appStoreVersions/draft", {
+                    "type": "appStoreVersions", "id": "draft", "attributes": update,
+                })], writes(requests))
 
     def test_a_rejected_version_resolves_its_own_item_in_its_own_submission(self):
-        writes = []
-
-        def api(method, path, data=None, **params):
-            if method != "GET":
-                writes.append((method, path, data))
-            if path == "reviewSubmissions":
-                return [submission("event", None, "UNRESOLVED_ISSUES"), submission("rejected", "version", "UNRESOLVED_ISSUES")]
-            if path == "reviewSubmissions/rejected/items":
-                return [item("other", "event-version", "REJECTED"), item("ours", "version", "REJECTED")]
-
-        with patch.object(asc, "api", side_effect=api):
+        with store_api({
+            "reviewSubmissions": [submission("event", None, "UNRESOLVED_ISSUES"), submission("rejected", "version", "UNRESOLVED_ISSUES")],
+            "reviewSubmissions/rejected/items": [item("other", "event-version", "REJECTED"), item("ours", "version", "REJECTED")],
+        }) as api:
             asc.submit_for_review("app", "version", "0.14.3")
         self.assertEqual([
             ("PATCH", "reviewSubmissionItems/ours", {"type": "reviewSubmissionItems", "id": "ours", "attributes": {"resolved": True}}),
             ("PATCH", "reviewSubmissions/rejected", {"type": "reviewSubmissions", "id": "rejected", "attributes": {"submitted": True}}),
-        ], writes)
+        ], writes(api))
 
     def test_a_rerun_resumes_its_own_submission_instead_of_withdrawing_it(self):
-        writes = []
-
-        def api(method, path, data=None, **params):
-            if method != "GET":
-                writes.append((method, path))
-            if path == "apps/app/appStoreVersions":
-                return [{"id": "draft", "attributes": {"appVersionState": "READY_FOR_REVIEW", "versionString": "0.14.3"}}, LIVE]
-            if path == "reviewSubmissions":
-                return [submission("resolved", "draft", "UNRESOLVED_ISSUES")]
-            if path == "reviewSubmissions/resolved/items":
-                return [item("ours", "draft", "READY_FOR_REVIEW")]
-
-        with patch.object(asc, "api", side_effect=api):
+        with store_api({
+            "apps/app/appStoreVersions": [draft("0.14.3", "READY_FOR_REVIEW"), LIVE],
+            "reviewSubmissions": [submission("resolved", "draft", "UNRESOLVED_ISSUES")],
+            "reviewSubmissions/resolved/items": [item("ours", "draft", "READY_FOR_REVIEW")],
+        }) as api:
             self.assertEqual((None, True), asc.draft_version("app", "0.14.3"))
-        self.assertEqual([("PATCH", "reviewSubmissions/resolved")], writes)
+        self.assertEqual([("PATCH", "reviewSubmissions/resolved", {
+            "type": "reviewSubmissions", "id": "resolved", "attributes": {"submitted": True},
+        })], writes(api))
 
-    def test_a_newer_tag_removes_its_version_from_an_unresolved_submission(self):
-        writes = []
-
+    def test_a_new_submission_carries_only_the_requested_version(self):
         def api(method, path, data=None, **params):
-            if method != "GET":
-                writes.append((method, path, data))
-            if path == "reviewSubmissions":
-                return [submission("unresolved", "review", "UNRESOLVED_ISSUES")]
-            if path == "reviewSubmissions/unresolved/items":
-                return [item("event", "other", "REJECTED"), item("ours", "review", "READY_FOR_REVIEW")]
-            if path == "appStoreVersions/review":
-                return {"attributes": {"appVersionState": "DEVELOPER_REJECTED"}}
-
-        with patch.object(asc, "api", side_effect=api):
-            asc.withdraw("app", "review", "0.10.0")
-        self.assertEqual([("PATCH", "reviewSubmissionItems/ours",
-                           {"type": "reviewSubmissionItems", "id": "ours", "attributes": {"removed": True}})], writes)
-
-    def test_an_unrelated_draft_submission_is_left_alone(self):
-        writes = []
-
-        def api(method, path, data=None, **params):
-            if method != "GET":
-                writes.append((method, path, data))
             if path == "reviewSubmissions" and method == "POST":
                 return {"id": "new"}
-            if path == "reviewSubmissions" and params.get("filter[state]") == "READY_FOR_REVIEW":
-                return [{"id": "event-draft"}]
+            if path == "reviewSubmissions" and params["filter[state]"] == "READY_FOR_REVIEW":
+                return drafts
             if path == "reviewSubmissions/event-draft/items":
                 return [item("event", "other", "READY_FOR_REVIEW")]
             return []
 
-        with patch.object(asc, "api", side_effect=api):
-            asc.submit_for_review("app", "version", "0.14.3")
-        self.assertEqual(["reviewSubmissions", "reviewSubmissionItems", "reviewSubmissions/new"], [path for _, path, _ in writes])
+        for drafts in ([], [{"id": "event-draft"}]):
+            with self.subTest(drafts=drafts), patch.object(asc, "api", side_effect=api) as requests:
+                asc.submit_for_review("app", "version", "0.14.3")
+                self.assertEqual([
+                    ("POST", "reviewSubmissions", ANY),
+                    ("POST", "reviewSubmissionItems", {"type": "reviewSubmissionItems", "relationships": {
+                        "reviewSubmission": {"data": {"type": "reviewSubmissions", "id": "new"}},
+                        "appStoreVersion": {"data": {"type": "appStoreVersions", "id": "version"}},
+                    }}),
+                    ("PATCH", "reviewSubmissions/new", {
+                        "type": "reviewSubmissions", "id": "new", "attributes": {"submitted": True},
+                    }),
+                ], writes(requests))
 
-    def test_a_new_submission_carries_the_version(self):
-        writes = []
-
-        def api(method, path, data=None, **params):
-            if method != "GET":
-                writes.append((method, path, data))
-            if path == "reviewSubmissions" and method == "POST":
-                return {"id": "new"}
-            if method == "GET":
-                return []
-
-        with patch.object(asc, "api", side_effect=api):
-            asc.submit_for_review("app", "version", "0.14.3")
-        self.assertEqual(["reviewSubmissions", "reviewSubmissionItems", "reviewSubmissions/new"], [path for _, path, _ in writes])
-        self.assertEqual({"reviewSubmission": {"data": {"type": "reviewSubmissions", "id": "new"}},
-                          "appStoreVersion": {"data": {"type": "appStoreVersions", "id": "version"}}}, writes[1][2]["relationships"])
-        self.assertEqual({"submitted": True}, writes[2][2]["attributes"])
 
 class UploadCleanupTests(unittest.TestCase):
     def test_a_failed_transfer_reclaims_its_reserved_image(self):
@@ -301,40 +263,49 @@ class UploadCleanupTests(unittest.TestCase):
 
 
 class MetadataTests(unittest.TestCase):
-    def test_only_text_that_differs_is_sent(self):
-        self.assertEqual({"keywords": "ssh"}, asc.differing({"description": "d", "keywords": "x"}, {"description": "d", "keywords": "ssh"}))
-        self.assertEqual({"subtitle": "s"}, asc.differing({"subtitle": None}, {"subtitle": "s"}))
+    def test_only_changed_fields_are_sent_to_the_editable_localizations(self):
+        reads = {
+            "appStoreVersions/version/appStoreVersionLocalizations": [
+                {"id": "other", "attributes": {"locale": "fr-FR"}},
+                {"id": "text", "attributes": {"locale": "en-US", "description": "same", "keywords": "old"}},
+            ],
+            "apps/app/appInfos": [{"id": "info", "attributes": {"state": "PREPARE_FOR_SUBMISSION"}}],
+            "appInfos/info/appInfoLocalizations": [
+                {"id": "details", "attributes": {"locale": "en-US", "name": "Old", "subtitle": None}},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as temporary, store_api(reads) as api:
+            locale = Path(temporary) / "en-US"
+            locale.mkdir()
+            (locale / "description.txt").write_text("same")
+            (locale / "keywords.txt").write_text("new")
+            (locale / "name.txt").write_text("App\n")
+            (locale / "subtitle.txt").write_text("Example")
+            (locale / "privacy_url.txt").write_text("https://example.com/privacy\n")
+            asc.apply_metadata("app", "version", Path(temporary), None)
+        self.assertCountEqual([
+            ("PATCH", "appStoreVersionLocalizations/text", {"keywords": "new"}),
+            ("PATCH", "appInfoLocalizations/details", {"name": "App", "subtitle": "Example", "privacyPolicyUrl": "https://example.com/privacy"}),
+        ], [(method, path, data["attributes"]) for method, path, data in writes(api)])
 
-    def test_files_map_to_store_fields_and_are_trimmed(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            (directory / "privacy_url.txt").write_text("https://example.com/privacy\n")
-            (directory / "name.txt").write_text("App\n")
-            self.assertEqual({"privacyPolicyUrl": "https://example.com/privacy", "name": "App"}, asc.read_fields(directory, asc.INFO_FIELDS))
-
-    def test_a_released_app_info_is_never_patched(self):
-        calls = []
-
-        def api(method, path, data=None, **params):
-            calls.append((method, path))
-            if path.endswith("/appStoreVersionLocalizations"):
-                return [{"id": "loc", "attributes": {"locale": "en-US", "description": "old"}}]
-            if path.endswith("/appInfos"):
-                return [{"id": "info", "attributes": {"state": "READY_FOR_DISTRIBUTION"}}]
-            return None
-
-        with tempfile.TemporaryDirectory() as temporary:
+    def test_released_info_is_left_alone_when_updating_version_text_and_notes(self):
+        with tempfile.TemporaryDirectory() as temporary, store_api({
+            "appStoreVersions/version/appStoreVersionLocalizations": [
+                {"id": "loc", "attributes": {"locale": "en-US", "description": "old", "whatsNew": "old"}},
+            ],
+            "apps/app/appInfos": [{"id": "info", "attributes": {"state": "READY_FOR_DISTRIBUTION"}}],
+        }) as api:
             locale = Path(temporary) / "en-US"
             locale.mkdir()
             (locale / "description.txt").write_text("new")
             (locale / "name.txt").write_text("App")
-            with patch.object(asc, "api", side_effect=api):
-                asc.apply_metadata("app", "version", Path(temporary), "- Fixed it.")
-        self.assertEqual([("PATCH", "appStoreVersionLocalizations/loc")], [call for call in calls if call[0] == "PATCH"])
-        self.assertNotIn("appInfoLocalizations", " ".join(path for _, path in calls))
+            asc.apply_metadata("app", "version", Path(temporary), "Fixed it.")
+        self.assertEqual([("PATCH", "appStoreVersionLocalizations/loc", {
+            "type": "appStoreVersionLocalizations", "id": "loc", "attributes": {"description": "new", "whatsNew": "Fixed it."},
+        })], writes(api))
 
 
-class VersionAndMetadataTests(unittest.TestCase):
+class VersionTests(unittest.TestCase):
     def test_only_a_newer_unreleased_version_is_accepted(self):
         responses = [[{"attributes": {"versionString": "2.13.0", "appVersionState": "READY_FOR_DISTRIBUTION"}},
                       {"attributes": {"versionString": "2.14.0", "appVersionState": "PREPARE_FOR_SUBMISSION"}}],
@@ -349,32 +320,6 @@ class VersionAndMetadataTests(unittest.TestCase):
                     asc.check_version("app", version)
                 self.assertEqual(["apps/app/appStoreVersions", "preReleaseVersions"], [call.args[1] for call in api.call_args_list])
                 self.assertEqual("app", api.call_args_list[1].kwargs["filter[app]"])
-
-    def test_an_editable_app_info_is_patched_and_whats_new_only_follows_a_release(self):
-        calls = []
-
-        def api(method, path, data=None, **params):
-            calls.append((method, path, data and data["attributes"]))
-            if path.endswith("/appStoreVersionLocalizations"):
-                return [{"id": "loc", "attributes": {"locale": "en-US", "description": "same", "whatsNew": "old"}}]
-            if path.endswith("/appInfos"):
-                return [{"id": "info", "attributes": {"state": "PREPARE_FOR_SUBMISSION"}}]
-            if path.endswith("/appInfoLocalizations"):
-                return [{"id": "infoloc", "attributes": {"locale": "en-US", "name": "Old"}}]
-            return None
-
-        with tempfile.TemporaryDirectory() as temporary:
-            locale = Path(temporary) / "en-US"
-            locale.mkdir()
-            (locale / "description.txt").write_text("same")
-            (locale / "name.txt").write_text("New")
-            with patch.object(asc, "api", side_effect=api):
-                asc.apply_metadata("app", "version", Path(temporary), None)
-                asc.apply_metadata("app", "version", Path(temporary), "- Fixed it.")
-        patches = [call for call in calls if call[0] == "PATCH"]
-        self.assertEqual([("PATCH", "appInfoLocalizations/infoloc", {"name": "New"}),
-                          ("PATCH", "appStoreVersionLocalizations/loc", {"whatsNew": "- Fixed it."}),
-                          ("PATCH", "appInfoLocalizations/infoloc", {"name": "New"})], patches)
 
 
 class TestFlightPolicyTests(unittest.TestCase):
