@@ -90,8 +90,8 @@ version tag, releases the app. The tag message lists the user-visible changes,
 one short sentence per line; it becomes What to Test, What's New and the GitHub
 release notes.
 
-1. `tag` checks the tag; `admit` then waits for CI on the same commit to pass,
-   and nothing leaves the runner before it does. Beside it, `numbers` reserves an integer above the largest first component of all
+1. `admit` checks the tag and waits for CI on the same commit to pass;
+   `numbers` then reserves an integer above the largest first component of all
    builds and pending uploads (one to three numeric components).
 2. `testflight` uploads a new build at or above that reservation, beside any
    older build of the same version. After an earlier attempt began uploading,
@@ -101,8 +101,8 @@ release notes.
    embedded framework deepest first, then each app bundle with its entitlements,
    exports once through Xcode cloud signing without renumbering (retrying
    once when Apple drops the connection), checks the
-   exported entitlements and every framework's distribution signature, waits
-   for `admit` and uploads exactly that export with `altool`. An
+   exported entitlements and every framework's distribution signature, and
+   uploads exactly that export with `altool`. An
    existing build skips archiving, signing and uploading. Its build-number
    output makes both following App Store Connect jobs select that exact upload,
    including on retries.
