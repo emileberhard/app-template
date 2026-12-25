@@ -114,7 +114,10 @@
   simulator settling after its first boot. Booting beside the build starved
   the build, and capturing both displays at once exceeded the capture
   deadline. Setting the appearance before the deadline starts waits out the
-  settling, so it stays. Deleting the simulator discards its appearance and
+  settling, so it stays. Hosted CI passes `--keep-simulators`, which reuses the
+  shared preview simulators that a push to main left settled in the Actions
+  cache; the release restores no cache and keeps new simulators.
+  Deleting the simulator discards its appearance and
   status bar, so only the shared preview simulator restores them.
 - **Freshness from the incremental build.** Every round runs `xcodebuild`
   instead of skipping it on a hash of chosen source files. Such a stamp misses
