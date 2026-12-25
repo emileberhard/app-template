@@ -8,12 +8,9 @@ permissions:
   contents: read
 
 jobs:
-  admit:
+  tag:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    permissions:
-      actions: read
-      contents: read
+    timeout-minutes: 5
     env:
       VERSION: ${{ github.ref_name }}
     steps:
@@ -30,6 +27,13 @@ jobs:
           newest=$(git tag --list | grep -E '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -1)
           [[ $newest == "$VERSION" ]] || { echo "::error::$newest is newer than $VERSION."; exit 1; }
 
+  admit:
+    needs: tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      actions: read
+    steps:
       - name: Wait for CI to pass on this commit
         timeout-minutes: 35
         env:
@@ -49,7 +53,7 @@ jobs:
           done
 
   numbers:
-    needs: admit
+    needs: tag
     runs-on: ubuntu-24.04
     environment: testflight
     timeout-minutes: 10
@@ -80,7 +84,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/AuthKey.p8"
 
   testflight:
-    needs: [admit, numbers]
+    needs: numbers
     runs-on: xcode-27
     environment: testflight
     concurrency: testflight
@@ -159,8 +163,6 @@ jobs:
           app="$RUNNER_TEMP/Starter.xcarchive/Products/Applications/Starter.app"
           scripts/sign-bundles sign "$app"
 
-      # Apps with a server wait here for the deployed server to run this version, as Lykta does.
-
       - name: Export and check the entitlements
         if: steps.build.outputs.uploaded != 'true'
         env:
@@ -184,6 +186,19 @@ jobs:
           done
           unzip -q "$RUNNER_TEMP/export/Starter.ipa" -d "$RUNNER_TEMP/check"
           scripts/sign-bundles check "$RUNNER_TEMP/check/Payload/Starter.app"
+
+      # Apps with a server also wait here for the deployed server to run this version, as Lykta does.
+      - name: Wait for green CI
+        if: steps.build.outputs.uploaded != 'true'
+        timeout-minutes: 40
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          until conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest" \
+            --jq '.jobs[] | select(.name == "admit") | .conclusion // ""') && [[ -n $conclusion ]]; do
+            sleep 10
+          done
+          [[ $conclusion == success ]] || { echo "::error::Admission ended $conclusion, so nothing is uploaded."; exit 1; }
 
       - name: Upload to TestFlight
         if: steps.build.outputs.uploaded != 'true'

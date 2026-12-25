@@ -37,12 +37,12 @@
   before archiving; `-skipPackageUpdates` needs packages already fetched even
   with `-onlyUsePackageVersionsFromResolvedFile`.
 - **Admission before credentials.** `testflight` holds the App Store Connect
-  key and runs the tag's build scripts, so it starts only after `admit` has
-  checked the tag; within one job, a later step is no boundary against code an
-  earlier one ran. Tagging a commit whose CI has already passed makes admission
-  take seconds. An unprivileged archive job handing its archive to the
-  privileged one would overlap the CI wait at the cost of an artifact transfer;
-  measure that before adding it.
+  key and runs the tag's build scripts, so it starts only after `tag` has
+  checked that the tag is annotated, the newest version and on `main`; within one
+  job, a later step is no boundary against code an earlier one ran. CI's result
+  says whether the commit works, not whether it may see the key, so the archive
+  and export run beside CI, and the upload and everything after it wait for
+  `admit`, which passes only when CI is green.
 - **One exact upload.** The `numbers` job reserves one above the largest
   first component across all uploaded builds and pending uploads, accepting
   Apple's one to three numeric components; a failed-jobs rerun keeps that
@@ -107,7 +107,9 @@
   `admit`, holds no credentials and hands its slides to `app-store` as an
   artifact, so App Review waits for neither a capture after TestFlight nor a Mac
   for the App Store Connect calls. It adds one hosted macOS job beside
-  `testflight` for the length of a capture.
+  `testflight` for the length of a capture. It waits for `admit` because a tag
+  pushed together with `main` would otherwise queue more hosted Macs than the
+  account's five.
 - **One fresh simulator at a time.** `capture app-store` builds, then
   creates, boots, installs and captures each display in turn, and prints each
   phase's seconds. On hosted runners nearly all of a capture is the new
