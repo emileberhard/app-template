@@ -231,7 +231,7 @@ def app_store(keep_simulators):
             run("xcrun", "simctl", "install", udid, APP)
             capturing = time.monotonic()
             run("xcrun", "simctl", "ui", udid, "appearance", "light")
-            capture(udid, bundle, ROOT / ".local/screenshot-captures" / display, APP_STORE_SCREENS, appearance="light", timeout=300)
+            capture(udid, bundle, ROOT / ".local/screenshot-captures" / display, APP_STORE_SCREENS, appearance="light", timeout=600)
             seconds[display] = {"boot": round(installing - booting, 1), "install": round(capturing - installing, 1),
                                 "capture": round(time.monotonic() - capturing, 1)}
     slides = []
