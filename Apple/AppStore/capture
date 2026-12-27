@@ -215,7 +215,10 @@ def kept_simulator(device):
     with warm_simulator(device) as udid:
         try:
             yield udid
-        finally:
+        except BaseException:
+            attempt("xcrun", "simctl", "shutdown", udid)
+            raise
+        else:
             run("xcrun", "simctl", "shutdown", udid)
 
 
