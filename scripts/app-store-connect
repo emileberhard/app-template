@@ -168,12 +168,12 @@ def submit_for_review(app, version_id, version):
     print(f"Submitted App Store version {version} for App Review.", file=sys.stderr)
 
 
-def upload(library, slide, created):
+def upload(library, slide, touched):
     contents = slide.read_bytes()
     image = api("POST", "appAssetLibraryImages", {"type": "appAssetLibraryImages",
                 "attributes": {"fileName": slide.name, "fileSize": len(contents), "category": "APP_SCREENSHOTS_AND_PREVIEWS"},
                 "relationships": {"assetLibrary": link("appAssetLibraries", library)}})
-    created.put(image["id"])
+    touched.put(image["id"])
     for part in image["attributes"]["uploadOperations"]:
         send(urllib.request.Request(part["url"], contents[part["offset"]:part["offset"] + part["length"]], method=part["method"],
                                     headers={header["name"]: header["value"] for header in part["requestHeaders"]}))
@@ -181,12 +181,12 @@ def upload(library, slide, created):
     return image["id"]
 
 
-def place(localization, images, display):
+def place(localization, images, display, touched):
     screenshots = {"placementType": "APP_SCREENSHOT", "placementGroup": display}
     old = api("GET", f"appStoreVersionLocalizations/{localization}/placements", limit=50, include="image",
               **{f"filter[{key}]": value for key, value in screenshots.items()})
-    displaced = {p["relationships"]["image"]["data"]["id"] for p in old}
     for placement in old:
+        touched.put(placement["relationships"]["image"]["data"]["id"])
         api("DELETE", f"appAssetLibraryPlacements/{placement['id']}")
     placements = [api("POST", "appAssetLibraryPlacements", {"type": "appAssetLibraryPlacements", "attributes": screenshots,
                       "relationships": {"image": link("appAssetLibraryImages", image),
@@ -196,11 +196,14 @@ def place(localization, images, display):
         "attributes": {"placementGroup": display},
         "relationships": {"orderedPlacements": {"data": [{"type": "appAssetLibraryPlacements", "id": p} for p in placements]},
                           "appStoreVersionLocalization": link("appStoreVersionLocalizations", localization)}})
-    return placements, displaced
+    return placements
 
 
-def delete_unplaced(images):
-    for image in images:
+def delete_unplaced(touched):
+    images = set()
+    while not touched.empty():
+        images.add(touched.get_nowait())
+    for image in sorted(images):
         placements = api("GET", f"appAssetLibraryImages/{image}", include="placements", **{"limit[placements]": 1})
         if not placements["relationships"]["placements"]["data"]:
             try:
@@ -411,28 +414,23 @@ def app_store(app, version, number, metadata, screenshots, notes):
     apply_metadata(app, version_id, Path(metadata), notes if released else None)
     library = api("GET", f"apps/{app}/assetLibrary")["id"]
     images = {}
-    created = queue.SimpleQueue()
-    placements, displaced = [], set()
+    touched = queue.SimpleQueue()
+    placements = []
     try:
         with concurrent.futures.ThreadPoolExecutor(sum(map(len, slides.values()))) as pool:
             for display, files in slides.items():
-                images[display] = list(pool.map(lambda slide: upload(library, slide, created), files))
+                images[display] = list(pool.map(lambda slide: upload(library, slide, touched), files))
         for localization in api("GET", f"appStoreVersions/{version_id}/appStoreVersionLocalizations", limit=50):
             for display, identifiers in images.items():
-                placed, replaced = place(localization["id"], identifiers, display)
-                placements += placed
-                displaced |= replaced
+                placements += place(localization["id"], identifiers, display, touched)
                 print(f"Placed {len(identifiers)} {display} screenshots on {localization['attributes']['locale']}.", file=sys.stderr)
     except BaseException:
         try:
-            reserved = []
-            while not created.empty():
-                reserved.append(created.get_nowait())
-            delete_unplaced(reserved)
+            delete_unplaced(touched)
         except RequestFailed as failure:
             print(f"Could not remove this run's unplaced screenshots: {failure}", file=sys.stderr)
         raise
-    delete_unplaced(displaced)
+    delete_unplaced(touched)
     if not released:
         print("Left What's New empty, because the App Store shows it only from the second release.", file=sys.stderr)
     build = wait(f"The {version} build", lambda: processed_build(app, version, number))
