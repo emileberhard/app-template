@@ -30,7 +30,7 @@ enum CaptureScreen: String, CaseIterable {
 }
 
 struct CaptureView: View {
-    static let directory = ProcessInfo.processInfo.environment["STARTER_CAPTURE"].map { URL(filePath: $0) }
+    static let directory = ProcessInfo.processInfo.environment["CAPTURE_DIRECTORY"].map { URL(filePath: $0) }
 
     let directory: URL
     @State private var screen: CaptureScreen?
@@ -60,11 +60,11 @@ struct CaptureView: View {
     }
 
     private func capture() async throws {
-        let screens = try CaptureScreen.named(ProcessInfo.processInfo.environment["STARTER_CAPTURE_SCREENS"])
+        let screens = try CaptureScreen.named(ProcessInfo.processInfo.environment["CAPTURE_SCREENS"])
         try FileManager.default.createDirectory(at: directory.appending(path: "jpg"), withIntermediateDirectories: true)
         UIView.setAnimationsEnabled(false)
         let window = try await keyWindow()
-        switch ProcessInfo.processInfo.environment["STARTER_CAPTURE_APPEARANCE"] {
+        switch ProcessInfo.processInfo.environment["CAPTURE_APPEARANCE"] {
         case "light": window.overrideUserInterfaceStyle = .light
         case "dark": window.overrideUserInterfaceStyle = .dark
         default: throw CaptureError("invalid capture appearance")

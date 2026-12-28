@@ -74,10 +74,10 @@ def build():
 def capture(udid, bundle, output, screens, appearance, timeout):
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
-    env = {**os.environ, "SIMCTL_CHILD_STARTER_CAPTURE": str(output),
-           "SIMCTL_CHILD_STARTER_CAPTURE_APPEARANCE": appearance}
+    env = {**os.environ, "SIMCTL_CHILD_CAPTURE_DIRECTORY": str(output),
+           "SIMCTL_CHILD_CAPTURE_APPEARANCE": appearance}
     if screens:
-        env["SIMCTL_CHILD_STARTER_CAPTURE_SCREENS"] = ",".join(screens)
+        env["SIMCTL_CHILD_CAPTURE_SCREENS"] = ",".join(screens)
     launch = ["xcrun", "simctl", "launch", "--terminate-running-process", "--console-pty", udid, bundle, *LOCALE]
     ready = output / "ready"
     console = output / "console.log"
