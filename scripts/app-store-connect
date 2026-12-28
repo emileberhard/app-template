@@ -87,7 +87,8 @@ def link(kind, identifier):
 
 
 def parse(version):
-    return tuple(int(part) for part in version.split("."))
+    parts = tuple(int(part) for part in version.split("."))
+    return parts + (0,) * (3 - len(parts))
 
 
 def draft_version(app, version):
@@ -240,8 +241,7 @@ def reserve_build(app, version, reserved, fenced):
 def build_components(number):
     if not isinstance(number, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", number):
         sys.exit(f"App Store Connect contains an unrecognized CFBundleVersion: {number!r}.")
-    parts = tuple(int(part) for part in number.split("."))
-    return parts + (0,) * (3 - len(parts))
+    return parse(number)
 
 
 def next_build_number(app):
@@ -254,10 +254,21 @@ def next_build_number(app):
 def processed_build(app, version, number):
     builds = api("GET", "builds", sort="-uploadedDate", limit=1, **{"filter[app]": app, "filter[preReleaseVersion.version]": version,
                  "filter[preReleaseVersion.platform]": "IOS", "filter[version]": number, "filter[buildAudienceType]": "APP_STORE_ELIGIBLE"})
-    state = builds[0]["attributes"]["processingState"] if builds else "PROCESSING"
+    if not builds:
+        refuse_rejected_upload(app, version, number)
+        return None
+    state = builds[0]["attributes"]["processingState"]
     if state in {"FAILED", "INVALID"}:
         sys.exit(f"The {version} build is {state}.")
     return builds[0]["id"] if state == "VALID" else None
+
+
+def refuse_rejected_upload(app, version, number):
+    uploads = api("GET", f"apps/{app}/buildUploads", sort="-uploadedDate", limit=1, **{
+        "filter[cfBundleShortVersionString]": version, "filter[cfBundleVersion]": number, "filter[platform]": "IOS"})
+    if uploads and uploads[0]["attributes"]["state"]["state"] == "FAILED":
+        reasons = "; ".join(f"{error['code']} {error['description']}" for error in uploads[0]["attributes"]["state"]["errors"])
+        sys.exit(f"Apple rejected the {version} ({number}) upload: {reasons}")
 
 
 def set_test_notes(app, build, notes):
@@ -271,12 +282,22 @@ def set_test_notes(app, build, notes):
             "id": localization["id"], "attributes": {"whatsNew": notes}})
 
 
+def add_to_groups(build, groups):
+    try:
+        api("POST", f"builds/{build}/relationships/betaGroups", [{"type": "betaGroups", "id": g["id"]} for g in groups])
+    except RequestFailed as failure:
+        if failure.status != 404:
+            raise
+        return None
+    return True
+
+
 def submit_beta(app, version, build):
     groups = api("GET", "betaGroups", limit=200, **{"filter[app]": app, "filter[isInternalGroup]": "false"})
     if not groups:
         print(f"The {version} build reaches the internal testers; the app has no external group to submit it to.", file=sys.stderr)
         return
-    api("POST", f"builds/{build}/relationships/betaGroups", [{"type": "betaGroups", "id": g["id"]} for g in groups])
+    wait(f"The {version} build", lambda: add_to_groups(build, groups))
     state = api("GET", f"builds/{build}/buildBetaDetail")["attributes"]["externalBuildState"]
     if state == "READY_FOR_BETA_SUBMISSION":
         api("POST", "betaAppReviewSubmissions", {"type": "betaAppReviewSubmissions", "relationships": {"build": link("builds", build)}})
@@ -354,7 +375,7 @@ def check_version(app, version):
     released = [v["attributes"]["versionString"] for v in api("GET", f"apps/{app}/appStoreVersions", **{"filter[platform]": "IOS", "limit": 200})
                 if v["attributes"]["appVersionState"] in RELEASED]
     uploaded = [v["attributes"]["version"] for v in api("GET", "preReleaseVersions", **{"filter[app]": app, "filter[platform]": "IOS", "limit": 200})]
-    if version in released:
+    if parse(version) in map(parse, released):
         sys.exit(f"App Store version {version} is already released.")
     newer = sorted({v for v in released + uploaded if parse(v) > parse(version)}, key=parse)
     if newer:
@@ -421,19 +442,24 @@ def app_store(app, version, number, metadata, screenshots, notes):
         print(f"::notice::App Store version {version} is ready for the app's first App Review submission, which stays manual.", file=sys.stderr)
 
 
+def releasing_app(bundle):
+    for app in api("GET", "apps", **{"filter[bundleId]": bundle}):
+        if app["attributes"]["bundleId"] == bundle:
+            return app["id"]
+    sys.exit(f"No app has the bundle ID {bundle}.")
+
+
 def main(command, *arguments):
     missing = [name for name in ("APP_STORE_CONNECT_KEY_ID", "APP_STORE_CONNECT_ISSUER_ID", "APP_STORE_CONNECT_KEY_PATH", "APP_BUNDLE_ID")
                if not os.environ.get(name)]
     if missing:
         sys.exit(f"Set {', '.join(missing)}.")
-    apps = api("GET", "apps", **{"filter[bundleId]": os.environ["APP_BUNDLE_ID"]})
-    if not apps:
-        sys.exit(f"No app has the bundle ID {os.environ['APP_BUNDLE_ID']}.")
+    app = releasing_app(os.environ["APP_BUNDLE_ID"])
     if command == "next-build-number":
-        print(next_build_number(apps[0]["id"]))
+        print(next_build_number(app))
         return
     if command == "check-version":
-        check_version(apps[0]["id"], arguments[0])
+        check_version(app, arguments[0])
         return
     if command == "build-number":
         version, reserved, fence = arguments
@@ -441,17 +467,17 @@ def main(command, *arguments):
             sys.exit("The upload fence must be fenced or open.")
         if not reserved.isdigit():
             sys.exit("The reserved build number must be an integer.")
-        number, uploaded = reserve_build(apps[0]["id"], version, reserved, fence == "fenced")
+        number, uploaded = reserve_build(app, version, reserved, fence == "fenced")
         print(number, "uploaded" if uploaded else "new")
         return
     version, number, *paths = arguments
     notes = Path(paths[-1]).read_text().strip()
     if command == "what-to-test":
-        what_to_test(apps[0]["id"], version, number, notes)
+        what_to_test(app, version, number, notes)
     elif command == "testflight":
-        testflight(apps[0]["id"], version, number, notes)
+        testflight(app, version, number, notes)
     else:
-        app_store(apps[0]["id"], version, number, *paths[:2], notes)
+        app_store(app, version, number, *paths[:2], notes)
 
 
 if __name__ == "__main__":
