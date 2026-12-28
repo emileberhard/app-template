@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 import base64
-import concurrent.futures
+import http.client
 import json
 import os
-import queue
 import random
 import subprocess
 import sys
@@ -11,19 +10,29 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 API = "https://api.appstoreconnect.apple.com/v1/"
 EDITABLE = {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED", "INVALID_BINARY"}
-IN_REVIEW = {"WAITING_FOR_REVIEW", "IN_REVIEW"}
-OPEN_SUBMISSIONS = "READY_FOR_REVIEW,WAITING_FOR_REVIEW,IN_REVIEW,UNRESOLVED_ISSUES,CANCELING"
 RELEASED = {"READY_FOR_DISTRIBUTION", "PROCESSING_FOR_DISTRIBUTION", "REPLACED_WITH_NEW_VERSION"}
+OPEN_SUBMISSIONS = "READY_FOR_REVIEW,WAITING_FOR_REVIEW,IN_REVIEW,UNRESOLVED_ISSUES,CANCELING"
+ACCEPTED = {"PROCESSING", "COMPLETE"}
 IN_BETA = {"WAITING_FOR_BETA_REVIEW", "IN_BETA_REVIEW", "BETA_APPROVED", "READY_FOR_BETA_TESTING", "IN_BETA_TESTING"}
+PLACED = {"ACTIVE", "PARENT_PREPARE_FOR_SUBMISSION", "PARENT_READY_FOR_REVIEW", "PARENT_WAITING_FOR_REVIEW", "PARENT_IN_REVIEW", "PARENT_APPROVED"}
+VERSION_FIELDS = {"description": "description", "keywords": "keywords", "promotional_text": "promotionalText", "support_url": "supportUrl"}
+INFO_FIELDS = {"name": "name", "subtitle": "subtitle", "privacy_url": "privacyPolicyUrl"}
 DEADLINE = time.monotonic() + 40 * 60
 
 
 class RequestFailed(Exception):
-    pass
+    def __init__(self, method, url, reason, status=None):
+        super().__init__(f"{method} {url.split('?')[0]} failed {reason}")
+        self.status = status
+
+
+def log(message):
+    print(message, file=sys.stderr)
 
 
 def token():
@@ -38,363 +47,318 @@ def token():
     return (signed + b"." + base64.urlsafe_b64encode(signature).rstrip(b"=")).decode()
 
 
-def send(request):
-    refreshed = False
+def send(method, url, body=None, headers=None):
+    repeatable = method != "POST" or "/relationships/" in url
     for attempt in range(6):
+        signed = {"Authorization": f"Bearer {token()}", "Content-Type": "application/json"} if headers is None else headers
+        delay = None
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
+            with urllib.request.urlopen(urllib.request.Request(url, body, method=method, headers=signed), timeout=60) as response:
                 return response.read()
         except urllib.error.HTTPError as error:
             with error:
-                if (error.code == 401 and request.get_method() == "GET" and not refreshed and attempt < 5
-                        and request.full_url.startswith(API) and request.has_header("Authorization")):
-                    request.add_header("Authorization", f"Bearer {token()}")
-                    refreshed = True
-                    continue
-                retryable = error.code == 429 or error.code >= 500 and request.get_method() != "POST"
-                if not retryable or attempt == 5:
-                    raise RequestFailed(f"{request.get_method()} {request.full_url.split('?')[0]} failed with {error.code}: {error.read().decode(errors='replace')[:2000]}")
-                delay = error.headers.get("Retry-After")
-        except (urllib.error.URLError, TimeoutError) as error:
-            if request.get_method() == "POST" or attempt == 5:
-                raise RequestFailed(f"{request.get_method()} {request.full_url.split('?')[0]} failed: {error}")
-            delay = None
+                if error.code == 404 and method == "DELETE":
+                    return b""
+                failure = RequestFailed(method, url, f"with {error.code}: {error.read().decode(errors='replace')[:2000]}", error.code)
+            delay = error.headers.get("Retry-After")
+            retry = error.code in {401, 429} or error.code >= 500 and repeatable
+        except (OSError, http.client.HTTPException) as error:
+            failure = RequestFailed(method, url, f"without an answer: {error!r}")
+            retry = repeatable
+        if not retry or attempt == 5:
+            raise failure
         time.sleep(float(delay) if delay and delay.isdigit() else 2 ** attempt * random.uniform(0.5, 1))
 
 
-def api(method, path, data=None, **params):
+def get(path, **params):
     url = API + path + ("?" + urllib.parse.urlencode(params) if params else "")
-    body = json.dumps({"data": data}).encode() if data else None
     records = []
-    while True:
-        response = send(urllib.request.Request(url, body, method=method, headers={
-            "Authorization": f"Bearer {token()}", "Content-Type": "application/json"}))
-        if not response:
-            return None
-        document = json.loads(response)
+    while url:
+        document = json.loads(send("GET", url))
         if not isinstance(document["data"], list):
             return document["data"]
-        records.extend(document["data"])
+        records += document["data"]
         url = document.get("links", {}).get("next")
-        if not url:
-            return records
+    return records
+
+
+def write(method, path, data=None):
+    response = send(method, API + path, json.dumps({"data": data}).encode() if data else None)
+    return json.loads(response)["data"] if response else None
+
+
+def create(kind, attributes=None, **relationships):
+    return write("POST", kind, {"type": kind} | ({"attributes": attributes} if attributes else {})
+                 | {"relationships": {name: {"data": data} for name, data in relationships.items()}})
+
+
+def change(kind, identifier, **attributes):
+    write("PATCH", f"{kind}/{identifier}", {"type": kind, "id": identifier, "attributes": attributes})
 
 
 def link(kind, identifier):
-    return {"data": {"type": kind, "id": identifier}}
-
-
-def parse(version):
-    return tuple(int(part) for part in version.split("."))
-
-
-def draft_version(app, version):
-    versions = api("GET", f"apps/{app}/appStoreVersions", **{"filter[platform]": "IOS", "limit": 200})
-    unreleased = [v for v in versions if v["attributes"]["appVersionState"] not in RELEASED]
-    released = len(unreleased) < len(versions)
-    if not unreleased:
-        return api("POST", "appStoreVersions", {"type": "appStoreVersions",
-                   "attributes": {"platform": "IOS", "versionString": version, "releaseType": "MANUAL"},
-                   "relationships": {"app": link("apps", app)}})["id"], released
-    draft = unreleased[0]
-    state, name = draft["attributes"]["appVersionState"], draft["attributes"]["versionString"]
-    if parse(name) > parse(version):
-        sys.exit(f"App Store version {name} is newer than {version}.")
-    if state in IN_REVIEW and name == version:
-        print(f"::notice::App Store version {version} is already {state}.", file=sys.stderr)
-        return None, released
-    if released and state == "READY_FOR_REVIEW" and name == version:
-        submit_for_review(app, draft["id"], version)
-        return None, released
-    if released and state == "READY_FOR_REVIEW":
-        withdraw(app, draft["id"], name)
-    elif state not in EDITABLE:
-        print(f"::notice::App Store version {name} is {state}; preparation of {version} is pending until it is released or removed from review.", file=sys.stderr)
-        return None, released
-    updated = api("PATCH", f"appStoreVersions/{draft['id']}", {"type": "appStoreVersions", "id": draft["id"],
-                  "attributes": {"releaseType": "MANUAL"} | ({"versionString": version} if name != version else {})})
-    if (updated["attributes"]["versionString"], updated["attributes"]["releaseType"]) != (version, "MANUAL"):
-        sys.exit(f"App Store Connect kept {name} as {updated['attributes']['versionString']} with release type {updated['attributes']['releaseType']}.")
-    return draft["id"], released
-
-
-def submission_for(app, version_id):
-    submissions = [s for s in api("GET", "reviewSubmissions", limit=200, include="appStoreVersionForReview",
-                                  **{"filter[app]": app, "filter[platform]": "IOS", "filter[state]": OPEN_SUBMISSIONS})
-                   if (s["relationships"]["appStoreVersionForReview"].get("data") or {}).get("id") == version_id]
-    if len(submissions) > 1:
-        sys.exit(f"App Store Connect shows {len(submissions)} open review submissions for one App Store version; inspect App Review.")
-    return submissions[0] if submissions else None
-
-
-def version_items(submission, version_id):
-    return [item for item in api("GET", f"reviewSubmissions/{submission}/items", limit=200, include="appStoreVersion")
-            if (item["relationships"]["appStoreVersion"].get("data") or {}).get("id") == version_id]
-
-
-def withdraw(app, version_id, name):
-    submission = submission_for(app, version_id)
-    state = submission and submission["attributes"]["state"]
-    if state == "READY_FOR_REVIEW":
-        for item in version_items(submission["id"], version_id):
-            api("DELETE", f"reviewSubmissionItems/{item['id']}")
-    elif state == "UNRESOLVED_ISSUES":
-        for item in version_items(submission["id"], version_id):
-            api("PATCH", f"reviewSubmissionItems/{item['id']}", {"type": "reviewSubmissionItems", "id": item["id"], "attributes": {"removed": True}})
-    elif state != "CANCELING":
-        sys.exit(f"App Store version {name} is in review, but its review submission is {state or 'missing'}; inspect App Review.")
-    wait(f"Removing {name} from review", lambda: api("GET", f"appStoreVersions/{version_id}")["attributes"]["appVersionState"] in EDITABLE or None)
-    print(f"Removed App Store version {name} from review.", file=sys.stderr)
-
-
-def submit_for_review(app, version_id, version):
-    submission = submission_for(app, version_id)
-    if submission:
-        for item in version_items(submission["id"], version_id):
-            if item["attributes"]["state"] == "REJECTED":
-                api("PATCH", f"reviewSubmissionItems/{item['id']}", {"type": "reviewSubmissionItems", "id": item["id"], "attributes": {"resolved": True}})
-    else:
-        drafts = [draft for draft in api("GET", "reviewSubmissions", limit=200, **{"filter[app]": app, "filter[platform]": "IOS", "filter[state]": "READY_FOR_REVIEW"})
-                  if not api("GET", f"reviewSubmissions/{draft['id']}/items", limit=1)]
-        submission = drafts[0] if drafts else api("POST", "reviewSubmissions", {"type": "reviewSubmissions",
-            "attributes": {"platform": "IOS"}, "relationships": {"app": link("apps", app)}})
-        api("POST", "reviewSubmissionItems", {"type": "reviewSubmissionItems", "relationships": {
-            "reviewSubmission": link("reviewSubmissions", submission["id"]), "appStoreVersion": link("appStoreVersions", version_id)}})
-    api("PATCH", f"reviewSubmissions/{submission['id']}", {"type": "reviewSubmissions", "id": submission["id"], "attributes": {"submitted": True}})
-    print(f"Submitted App Store version {version} for App Review.", file=sys.stderr)
-
-
-def upload(library, slide, created):
-    contents = slide.read_bytes()
-    image = api("POST", "appAssetLibraryImages", {"type": "appAssetLibraryImages",
-                "attributes": {"fileName": slide.name, "fileSize": len(contents), "category": "APP_SCREENSHOTS_AND_PREVIEWS"},
-                "relationships": {"assetLibrary": link("appAssetLibraries", library)}})
-    created.put(image["id"])
-    for part in image["attributes"]["uploadOperations"]:
-        send(urllib.request.Request(part["url"], contents[part["offset"]:part["offset"] + part["length"]], method=part["method"],
-                                    headers={header["name"]: header["value"] for header in part["requestHeaders"]}))
-    api("PATCH", f"appAssetLibraryImages/{image['id']}", {"type": "appAssetLibraryImages", "id": image["id"], "attributes": {"uploaded": True}})
-    return image["id"]
-
-
-def place(localization, images, display):
-    screenshots = {"placementType": "APP_SCREENSHOT", "placementGroup": display}
-    old = api("GET", f"appStoreVersionLocalizations/{localization}/placements", limit=50, include="image",
-              **{f"filter[{key}]": value for key, value in screenshots.items()})
-    displaced = {p["relationships"]["image"]["data"]["id"] for p in old}
-    for placement in old:
-        api("DELETE", f"appAssetLibraryPlacements/{placement['id']}")
-    placements = [api("POST", "appAssetLibraryPlacements", {"type": "appAssetLibraryPlacements", "attributes": screenshots,
-                      "relationships": {"image": link("appAssetLibraryImages", image),
-                                        "appStoreVersionLocalization": link("appStoreVersionLocalizations", localization)}})["id"]
-                  for image in images]
-    api("POST", "appAssetLibraryPlacementOrderingRequests", {"type": "appAssetLibraryPlacementOrderingRequests",
-        "attributes": {"placementGroup": display},
-        "relationships": {"orderedPlacements": {"data": [{"type": "appAssetLibraryPlacements", "id": p} for p in placements]},
-                          "appStoreVersionLocalization": link("appStoreVersionLocalizations", localization)}})
-    return placements, displaced
-
-
-def delete_unplaced(images):
-    for image in images:
-        placements = api("GET", f"appAssetLibraryImages/{image}", include="placements", **{"limit[placements]": 1})
-        if not placements["relationships"]["placements"]["data"]:
-            try:
-                api("DELETE", f"appAssetLibraryImages/{image}")
-            except RequestFailed as failure:
-                if "ASSET_PREVIOUSLY_SUBMITTED_FOR_REVIEW" not in str(failure):
-                    raise
+    return {"type": kind, "id": identifier}
 
 
 def wait(description, check):
-    while (result := check()) is None:
+    while not (result := check()):
         if time.monotonic() > DEADLINE:
             sys.exit(f"{description} did not finish processing within 40 minutes of the start.")
         time.sleep(20)
     return result
 
 
+def upload_states(app, version, number):
+    uploads = get(f"apps/{app}/buildUploads", **{"filter[cfBundleShortVersionString]": version, "filter[cfBundleVersion]": number, "filter[platform]": "IOS"})
+    return {upload["attributes"]["state"]["state"]: upload["attributes"]["state"] for upload in uploads}
+
+
 def uploaded(app, version, number):
-    uploads = api("GET", f"apps/{app}/buildUploads", **{"filter[cfBundleShortVersionString]": version, "filter[platform]": "IOS", "limit": 200})
-    return any(u["attributes"]["cfBundleVersion"] == number and u["attributes"]["state"]["state"] in {"PROCESSING", "COMPLETE"} for u in uploads)
+    print("true" if ACCEPTED & upload_states(app, version, number).keys() else "false")
 
 
 def processed_build(app, version, number):
-    builds = api("GET", "builds", sort="-uploadedDate", limit=1, **{"filter[app]": app, "filter[preReleaseVersion.version]": version,
-                 "filter[preReleaseVersion.platform]": "IOS", "filter[version]": number, "filter[buildAudienceType]": "APP_STORE_ELIGIBLE"})
-    state = builds[0]["attributes"]["processingState"] if builds else "PROCESSING"
-    if state in {"FAILED", "INVALID"}:
-        sys.exit(f"The {version} build is {state}.")
-    return builds[0]["id"] if state == "VALID" else None
+    def check():
+        builds = get("builds", **{"filter[app]": app, "filter[preReleaseVersion.version]": version, "filter[preReleaseVersion.platform]": "IOS",
+                                  "filter[version]": number, "filter[buildAudienceType]": "APP_STORE_ELIGIBLE"})
+        if not builds:
+            uploads = upload_states(app, version, number)
+            if "FAILED" in uploads and not ACCEPTED & uploads.keys():
+                sys.exit(f"Apple rejected the {version} ({number}) upload: {uploads['FAILED']['errors']}")
+            return None
+        state = builds[0]["attributes"]["processingState"]
+        if state in {"FAILED", "INVALID"}:
+            sys.exit(f"The {version} build is {state}.")
+        return builds[0]["id"] if state == "VALID" else None
+
+    return wait(f"The {version} build", check)
 
 
-def set_test_notes(app, build, notes):
-    localizations = api("GET", f"builds/{build}/betaBuildLocalizations", limit=50)
-    if not localizations:
-        locale = api("GET", f"apps/{app}")["attributes"]["primaryLocale"]
-        api("POST", "betaBuildLocalizations", {"type": "betaBuildLocalizations",
-            "attributes": {"locale": locale, "whatsNew": notes}, "relationships": {"build": link("builds", build)}})
-    for localization in localizations:
-        api("PATCH", f"betaBuildLocalizations/{localization['id']}", {"type": "betaBuildLocalizations",
-            "id": localization["id"], "attributes": {"whatsNew": notes}})
-
-
-def submit_beta(app, version, build):
-    groups = api("GET", "betaGroups", limit=200, **{"filter[app]": app, "filter[isInternalGroup]": "false"})
+def testflight(app, version, number, notes):
+    build = processed_build(app, version, number)
+    set_test_notes(app, build, Path(notes).read_text().strip())
+    groups = get("betaGroups", **{"filter[app]": app, "filter[isInternalGroup]": "false"})
     if not groups:
-        print(f"The {version} build reaches the internal testers; the app has no external group to submit it to.", file=sys.stderr)
+        log(f"The {version} build reaches the internal testers; the app has no external group to submit it to.")
         return
-    api("POST", f"builds/{build}/relationships/betaGroups", [{"type": "betaGroups", "id": g["id"]} for g in groups])
-    state = api("GET", f"builds/{build}/buildBetaDetail")["attributes"]["externalBuildState"]
+    wait(f"The {version} build", lambda: add_to_groups(build, groups))
+    state = get(f"builds/{build}/buildBetaDetail")["attributes"]["externalBuildState"]
     if state == "READY_FOR_BETA_SUBMISSION":
-        api("POST", "betaAppReviewSubmissions", {"type": "betaAppReviewSubmissions", "relationships": {"build": link("builds", build)}})
-        print(f"Submitted the {version} build for TestFlight review for {', '.join(g['attributes']['name'] for g in groups)}.", file=sys.stderr)
+        create("betaAppReviewSubmissions", build=link("builds", build))
+        log(f"Submitted the {version} build for TestFlight review.")
     elif state in IN_BETA:
-        print(f"The {version} build is already {state} in TestFlight.", file=sys.stderr)
+        log(f"The {version} build is already {state} in TestFlight.")
     else:
         sys.exit(f"The {version} build is {state} in TestFlight, so it cannot go to external testers.")
 
 
-def wait_for_screenshots(placements):
-    ready = {"ACTIVE", "PARENT_PREPARE_FOR_SUBMISSION", "PARENT_READY_FOR_REVIEW",
-             "PARENT_WAITING_FOR_REVIEW", "PARENT_IN_REVIEW", "PARENT_APPROVED"}
-    while True:
-        attributes = {p: api("GET", f"appAssetLibraryPlacements/{p}")["attributes"] for p in placements}
-        failed = [a["stateDetails"] for a in attributes.values() if a["state"] == "FAILED"]
-        if failed:
-            sys.exit(f"App Store Connect could not process a screenshot: {failed}")
-        states = {p: a["state"] for p, a in attributes.items()}
-        if all(state in ready for state in states.values()):
+def add_to_groups(build, groups):
+    try:
+        write("POST", f"builds/{build}/relationships/betaGroups", [link("betaGroups", group["id"]) for group in groups])
+    except RequestFailed as failure:
+        if failure.status != 404:
+            raise
+        return False
+    return True
+
+
+def set_test_notes(app, build, notes):
+    localizations = get(f"builds/{build}/betaBuildLocalizations")
+    if not localizations:
+        locale = get(f"apps/{app}")["attributes"]["primaryLocale"]
+        create("betaBuildLocalizations", {"locale": locale, "whatsNew": notes}, build=link("builds", build))
+    for localization in localizations:
+        change("betaBuildLocalizations", localization["id"], whatsNew=notes)
+
+
+def app_store(app, version, number, metadata, screenshots, notes):
+    versions = get(f"apps/{app}/appStoreVersions", **{"filter[platform]": "IOS"})
+    unreleased = [v for v in versions if v["attributes"]["appVersionState"] not in RELEASED]
+    released = len(unreleased) < len(versions)
+    if unreleased:
+        version_id = claim_draft(app, unreleased[0], version, released)
+        if not version_id:
             return
-        if time.monotonic() > DEADLINE:
-            sys.exit(f"The screenshots did not finish processing within 40 minutes of the start. Last placement states: {states}.")
-        time.sleep(20)
+    else:
+        version_id = create("appStoreVersions", {"platform": "IOS", "versionString": version, "releaseType": "MANUAL"}, app=link("apps", app))["id"]
+    apply_metadata(app, version_id, Path(metadata), Path(notes).read_text().strip() if released else None)
+    placements = replace_screenshots(app, version_id, Path(screenshots))
+    build = processed_build(app, version, number)
+    write("PATCH", f"appStoreVersions/{version_id}/relationships/build", link("builds", build))
+    wait("The screenshots", lambda: screenshots_ready(placements))
+    if released:
+        submit_for_review(app, version_id, version)
+    else:
+        log(f"::notice::App Store version {version} is ready for the app's first App Review submission, which stays manual. "
+            "What's New is empty, because the App Store shows it only from the second release.")
 
 
-VERSION_FIELDS = {"description": "description", "keywords": "keywords", "promotional_text": "promotionalText", "support_url": "supportUrl"}
-INFO_FIELDS = {"name": "name", "subtitle": "subtitle", "privacy_url": "privacyPolicyUrl"}
+def claim_draft(app, draft, version, released):
+    state, name = draft["attributes"]["appVersionState"], draft["attributes"]["versionString"]
+    if [int(part) for part in name.split(".")] > [int(part) for part in version.split(".")]:
+        sys.exit(f"App Store version {name} is newer than {version}.")
+    if released and state == "READY_FOR_REVIEW":
+        if name == version:
+            submit_for_review(app, draft["id"], version)
+            return None
+        withdraw(app, draft["id"], name)
+    elif state not in EDITABLE:
+        log(f"::notice::App Store version {name} is {state} and stays as it is; a newer version waits until it is released or removed from review.")
+        return None
+    change("appStoreVersions", draft["id"], releaseType="MANUAL", **({"versionString": version} if name != version else {}))
+    return draft["id"]
+
+
+def submission_for(app, version_id):
+    submissions = get("reviewSubmissions", include="appStoreVersionForReview",
+                      **{"filter[app]": app, "filter[platform]": "IOS", "filter[state]": OPEN_SUBMISSIONS})
+    return next((s for s in submissions if refers_to(s, "appStoreVersionForReview", version_id)), None)
+
+
+def version_items(submission, version_id):
+    items = get(f"reviewSubmissions/{submission['id']}/items", include="appStoreVersion")
+    return [item for item in items if refers_to(item, "appStoreVersion", version_id)]
+
+
+def refers_to(record, relationship, identifier):
+    return (record["relationships"][relationship].get("data") or {}).get("id") == identifier
+
+
+def withdraw(app, version_id, name):
+    submission = submission_for(app, version_id)
+    state = submission and submission["attributes"]["state"]
+    if state == "READY_FOR_REVIEW":
+        for item in version_items(submission, version_id):
+            write("DELETE", f"reviewSubmissionItems/{item['id']}")
+    elif state == "UNRESOLVED_ISSUES":
+        for item in version_items(submission, version_id):
+            change("reviewSubmissionItems", item["id"], removed=True)
+    elif state != "CANCELING":
+        sys.exit(f"App Store version {name} is in review, but its review submission is {state or 'missing'}; inspect App Review.")
+    wait(f"Removing {name} from review", lambda: get(f"appStoreVersions/{version_id}")["attributes"]["appVersionState"] in EDITABLE)
+
+
+def submit_for_review(app, version_id, version):
+    submission = submission_for(app, version_id)
+    if submission:
+        for item in version_items(submission, version_id):
+            if item["attributes"]["state"] == "REJECTED":
+                change("reviewSubmissionItems", item["id"], resolved=True)
+    else:
+        drafts = get("reviewSubmissions", **{"filter[app]": app, "filter[platform]": "IOS", "filter[state]": "READY_FOR_REVIEW"})
+        submission = (next((draft for draft in drafts if not get(f"reviewSubmissions/{draft['id']}/items")), None)
+                      or create("reviewSubmissions", {"platform": "IOS"}, app=link("apps", app)))
+        create("reviewSubmissionItems", reviewSubmission=link("reviewSubmissions", submission["id"]), appStoreVersion=link("appStoreVersions", version_id))
+    change("reviewSubmissions", submission["id"], submitted=True)
+    log(f"Submitted App Store version {version} for App Review.")
+
+
+def apply_metadata(app, version_id, root, notes):
+    texts = sorted(directory for directory in root.iterdir() if directory.is_dir()) if root.is_dir() else []
+    existing = by_locale(get(f"appStoreVersions/{version_id}/appStoreVersionLocalizations"))
+    whats_new = {"whatsNew": notes} if notes else {}
+    for locale in sorted({directory.name for directory in texts} | existing.keys()):
+        save_localization("appStoreVersionLocalizations", existing.get(locale), locale, read_fields(root / locale, VERSION_FIELDS) | whats_new,
+                          appStoreVersion=link("appStoreVersions", version_id))
+    if not texts:
+        return
+    infos = [info for info in get(f"apps/{app}/appInfos") if info["attributes"]["state"] in EDITABLE]
+    if not infos:
+        log("::notice::The app info is not editable, so the name, subtitle and privacy URL stay as they are.")
+        return
+    existing = by_locale(get(f"appInfos/{infos[0]['id']}/appInfoLocalizations"))
+    for directory in texts:
+        if fields := read_fields(directory, INFO_FIELDS):
+            save_localization("appInfoLocalizations", existing.get(directory.name), directory.name, fields, appInfo=link("appInfos", infos[0]["id"]))
+
+
+def by_locale(localizations):
+    return {localization["attributes"]["locale"]: localization for localization in localizations}
 
 
 def read_fields(directory, fields):
     return {attribute: (directory / f"{name}.txt").read_text().strip() for name, attribute in fields.items() if (directory / f"{name}.txt").exists()}
 
 
-def differing(current, wanted):
-    return {key: value for key, value in wanted.items() if (current.get(key) or "") != value}
-
-
-def update(kind, record, current, wanted):
-    changes = differing(current, wanted)
-    if changes:
-        api("PATCH", f"{kind}/{record}", {"type": kind, "id": record, "attributes": changes})
-    return sorted(changes)
-
-
-def apply_metadata(app, version_id, root, notes):
-    directories = {directory.name: directory for directory in root.iterdir() if directory.is_dir()} if root.is_dir() else {}
-    existing = {entry["attributes"]["locale"]: entry for entry in
-                api("GET", f"appStoreVersions/{version_id}/appStoreVersionLocalizations", limit=50)}
-    infos = [info for info in api("GET", f"apps/{app}/appInfos") if info["attributes"]["state"] in EDITABLE] if directories else []
-    info_locales = {entry["attributes"]["locale"]: entry for entry in
-                    api("GET", f"appInfos/{infos[0]['id']}/appInfoLocalizations", limit=50)} if infos else {}
-    for locale in sorted(directories.keys() | existing.keys()):
-        directory = directories.get(locale)
-        wanted = (read_fields(directory, VERSION_FIELDS) if directory else {}) | ({"whatsNew": notes} if notes else {})
-        if locale not in existing:
-            api("POST", "appStoreVersionLocalizations", {"type": "appStoreVersionLocalizations", "attributes": {"locale": locale} | wanted,
-                "relationships": {"appStoreVersion": link("appStoreVersions", version_id)}})
-            changed = sorted(wanted)
-        else:
-            changed = update("appStoreVersionLocalizations", existing[locale]["id"], existing[locale]["attributes"], wanted)
-        wanted_info = read_fields(directory, INFO_FIELDS) if directory else {}
-        if locale in info_locales:
-            changed += update("appInfoLocalizations", info_locales[locale]["id"], info_locales[locale]["attributes"], wanted_info)
-        elif wanted_info and not infos:
-            print(f"::notice::The app info is not editable, so the {locale} name, subtitle and privacy URL stay as they are.", file=sys.stderr)
-        elif wanted_info:
-            api("POST", "appInfoLocalizations", {"type": "appInfoLocalizations", "attributes": {"locale": locale} | wanted_info,
-                "relationships": {"appInfo": link("appInfos", infos[0]["id"])}})
-            changed += sorted(wanted_info)
-        print(f"Updated {', '.join(changed) or 'nothing'} for {locale}.", file=sys.stderr)
-
-
-def testflight(app, version, number, notes):
-    build = wait(f"The {version} build", lambda: processed_build(app, version, number))
-    set_test_notes(app, build, notes)
-    submit_beta(app, version, build)
-
-
-def app_store(app, version, number, metadata, screenshots, notes):
-    root = Path(screenshots)
-    slides = {directory.name: sorted(p for p in directory.glob("*") if p.suffix.lower() in {".png", ".jpg", ".jpeg"})
-              for directory in sorted(root.iterdir()) if directory.is_dir()} if root.is_dir() else {}
-    if not slides:
-        sys.exit(f"Capture the screenshots into one {root} subdirectory per placement group first.")
-    for display, files in slides.items():
-        if not 1 <= len(files) <= 10:
-            sys.exit(f"Provide 1–10 PNG or JPEG screenshots in {display}.")
-    version_id, released = draft_version(app, version)
-    if version_id is None:
+def save_localization(kind, existing, locale, fields, **parent):
+    if not existing:
+        create(kind, {"locale": locale} | fields, **parent)
         return
-    apply_metadata(app, version_id, Path(metadata), notes if released else None)
-    library = api("GET", f"apps/{app}/assetLibrary")["id"]
-    images = {}
-    created = queue.SimpleQueue()
+    changes = {name: value for name, value in fields.items() if (existing["attributes"].get(name) or "") != value}
+    if changes:
+        change(kind, existing["id"], **changes)
+
+
+def replace_screenshots(app, version_id, root):
+    library = get(f"apps/{app}/assetLibrary")["id"]
+    localizations = get(f"appStoreVersions/{version_id}/appStoreVersionLocalizations")
     placements, displaced = [], set()
-    try:
-        with concurrent.futures.ThreadPoolExecutor(sum(map(len, slides.values()))) as pool:
-            for display, files in slides.items():
-                images[display] = list(pool.map(lambda slide: upload(library, slide, created), files))
-        for localization in api("GET", f"appStoreVersions/{version_id}/appStoreVersionLocalizations", limit=50):
-            for display, identifiers in images.items():
-                placed, replaced = place(localization["id"], identifiers, display)
+    with ThreadPoolExecutor() as pool:
+        for display in sorted(root.iterdir()):
+            images = list(pool.map(lambda slide: upload(library, slide), sorted(display.iterdir())))
+            for localization in localizations:
+                placed, replaced = place(localization["id"], images, display.name)
                 placements += placed
                 displaced |= replaced
-                print(f"Placed {len(identifiers)} {display} screenshots on {localization['attributes']['locale']}.", file=sys.stderr)
-    except BaseException:
-        try:
-            reserved = []
-            while not created.empty():
-                reserved.append(created.get_nowait())
-            delete_unplaced(reserved)
-        except RequestFailed as failure:
-            print(f"Could not remove this run's unplaced screenshots: {failure}", file=sys.stderr)
-        raise
-    delete_unplaced(displaced)
-    if not released:
-        print("Left What's New empty, because the App Store shows it only from the second release.", file=sys.stderr)
-    build = wait(f"The {version} build", lambda: processed_build(app, version, number))
-    api("PATCH", f"appStoreVersions/{version_id}/relationships/build", {"type": "builds", "id": build})
-    wait_for_screenshots(placements)
-    if released:
-        submit_for_review(app, version_id, version)
-    else:
-        print(f"::notice::App Store version {version} is ready for the app's first App Review submission, which stays manual.", file=sys.stderr)
+    for image in displaced:
+        delete_unplaced(image)
+    return placements
+
+
+def upload(library, slide):
+    contents = slide.read_bytes()
+    image = create("appAssetLibraryImages", {"fileName": slide.name, "fileSize": len(contents), "category": "APP_SCREENSHOTS_AND_PREVIEWS"},
+                   assetLibrary=link("appAssetLibraries", library))
+    for part in image["attributes"]["uploadOperations"]:
+        send(part["method"], part["url"], contents[part["offset"]:part["offset"] + part["length"]],
+             {header["name"]: header["value"] for header in part["requestHeaders"]})
+    change("appAssetLibraryImages", image["id"], uploaded=True)
+    return image["id"]
+
+
+def place(localization, images, display):
+    group = {"placementType": "APP_SCREENSHOT", "placementGroup": display}
+    parent = link("appStoreVersionLocalizations", localization)
+    old = get(f"appStoreVersionLocalizations/{localization}/placements", include="image", **{f"filter[{key}]": value for key, value in group.items()})
+    for placement in old:
+        write("DELETE", f"appAssetLibraryPlacements/{placement['id']}")
+    placements = [create("appAssetLibraryPlacements", group, image=link("appAssetLibraryImages", image), appStoreVersionLocalization=parent)["id"]
+                  for image in images]
+    create("appAssetLibraryPlacementOrderingRequests", {"placementGroup": display},
+           orderedPlacements=[link("appAssetLibraryPlacements", placement) for placement in placements], appStoreVersionLocalization=parent)
+    return placements, {placement["relationships"]["image"]["data"]["id"] for placement in old}
+
+
+def delete_unplaced(image):
+    if get(f"appAssetLibraryImages/{image}/placements"):
+        return
+    try:
+        write("DELETE", f"appAssetLibraryImages/{image}")
+    except RequestFailed as failure:
+        if "ASSET_PREVIOUSLY_SUBMITTED_FOR_REVIEW" not in str(failure):
+            raise
+
+
+def screenshots_ready(placements):
+    attributes = [get(f"appAssetLibraryPlacements/{placement}")["attributes"] for placement in placements]
+    failed = [a["stateDetails"] for a in attributes if a["state"] == "FAILED"]
+    if failed:
+        sys.exit(f"App Store Connect could not process a screenshot: {failed}")
+    pending = {a["state"] for a in attributes} - PLACED
+    if pending:
+        log(f"Screenshots are still {', '.join(sorted(pending))}.")
+    return not pending
 
 
 def main(command, *arguments):
-    missing = [name for name in ("APP_STORE_CONNECT_KEY_ID", "APP_STORE_CONNECT_ISSUER_ID", "APP_STORE_CONNECT_KEY_PATH", "APP_BUNDLE_ID")
-               if not os.environ.get(name)]
-    if missing:
-        sys.exit(f"Set {', '.join(missing)}.")
-    apps = api("GET", "apps", **{"filter[bundleId]": os.environ["APP_BUNDLE_ID"]})
-    if not apps:
-        sys.exit(f"No app has the bundle ID {os.environ['APP_BUNDLE_ID']}.")
-    version, number, *paths = arguments
-    if command == "uploaded":
-        print("true" if uploaded(apps[0]["id"], version, number) else "false")
-        return
-    notes = Path(paths[-1]).read_text().strip()
-    if command == "testflight":
-        testflight(apps[0]["id"], version, number, notes)
-    else:
-        app_store(apps[0]["id"], version, number, *paths[:2], notes)
+    bundle = os.environ["APP_BUNDLE_ID"]
+    app = next((app["id"] for app in get("apps", **{"filter[bundleId]": bundle}) if app["attributes"]["bundleId"] == bundle), None)
+    if not app:
+        sys.exit(f"No app has the bundle ID {bundle}.")
+    {"uploaded": uploaded, "testflight": testflight, "app-store": app_store}[command](app, *arguments)
 
 
 if __name__ == "__main__":
-    counts = {"uploaded": 4, "testflight": 5, "app-store": 7}
-    if len(sys.argv) != counts.get(sys.argv[1] if len(sys.argv) > 1 else "", 0):
-        sys.exit("Usage: scripts/app-store-connect uploaded VERSION BUILD\n       scripts/app-store-connect testflight VERSION BUILD NOTES\n       scripts/app-store-connect app-store VERSION BUILD METADATA SCREENSHOTS NOTES")
     try:
         main(*sys.argv[1:])
     except RequestFailed as failure:

@@ -3,12 +3,11 @@ import json
 import tempfile
 import unittest
 import urllib.error
-import urllib.request
 from http.client import HTTPMessage
 from importlib.machinery import ModuleSpec, SourceFileLoader
 from importlib.util import module_from_spec
 from pathlib import Path
-from unittest.mock import ANY, patch
+from unittest.mock import patch
 
 loader = SourceFileLoader("app_store_connect", str(Path(__file__).resolve().parents[1] / "app-store-connect"))
 asc = module_from_spec(ModuleSpec(loader.name, loader))
@@ -18,341 +17,295 @@ loader.exec_module(asc)
 def setUpModule():
     for stub in (
         patch("sys.stderr", new_callable=io.StringIO),
-        patch.object(asc.time, "sleep", side_effect=AssertionError("Unexpected wait")),
+        patch.object(asc.time, "sleep"),
+        patch.object(asc.time, "monotonic", side_effect=AssertionError("Unexpected wait")),
     ):
         stub.start()
         unittest.addModuleCleanup(stub.stop)
 
 
-class ScreenshotProcessingTests(unittest.TestCase):
-    def test_ready_placements_need_no_further_processing(self):
-        for state in ("ACTIVE", "PARENT_PREPARE_FOR_SUBMISSION", "PARENT_READY_FOR_REVIEW",
-                      "PARENT_WAITING_FOR_REVIEW", "PARENT_IN_REVIEW", "PARENT_APPROVED"):
-            with self.subTest(state=state), patch.object(asc, "api", return_value={"attributes": {"state": state}}):
-                asc.wait_for_screenshots(["screenshot"])
+class StoreTestCase(unittest.TestCase):
+    def store(self, reads):
+        def get(path, **params):
+            answer = reads[path]
+            return next(answer) if hasattr(answer, "__next__") else answer
 
-    def test_timeout_identifies_the_placement_and_its_last_state(self):
-        for state in ("ASSET_PROCESSING", "PENDING", "UPLOAD_COMPLETE", "PARENT_FUTURE_STATE"):
-            responses = [{"attributes": {"state": name}} for name in ("PENDING", state)]
-            with self.subTest(state=state), patch.object(asc, "api", side_effect=responses), \
-                 patch.object(asc.time, "monotonic", side_effect=[0, asc.DEADLINE + 1]), patch.object(asc.time, "sleep"), \
-                 self.assertRaisesRegex(SystemExit, f"phone-1.*{state}"):
-                asc.wait_for_screenshots(["phone-1"])
+        self.writes = []
 
-    def test_waits_until_every_placement_is_ready(self):
-        states = {
-            "appAssetLibraryPlacements/ipad": iter(["ACTIVE"]),
-            "appAssetLibraryPlacements/iphone": iter(["PENDING", "ACTIVE"]),
-        }
+        def write(method, path, data=None):
+            self.writes.append((method, path, data))
+            return {"id": f"new-{len(self.writes)}", "attributes": {"uploadOperations": []}}
 
-        def api(method, path):
-            return {"attributes": {"state": next(states[path], "ACTIVE")}}
+        self.enterContext(patch.object(asc.time, "monotonic", return_value=0))
+        self.enterContext(patch.object(asc, "write", write))
+        return self.enterContext(patch.object(asc, "get", side_effect=get))
 
-        with patch.object(asc, "api", api), patch.object(asc.time, "sleep", side_effect=[None]):
-            asc.wait_for_screenshots(["ipad", "iphone"])
-        for remaining in states.values():
-            self.assertEqual([], list(remaining))
+    def changes(self):
+        return [(method, path, (data or {}).get("attributes")) for method, path, data in self.writes]
+
+
+def state(name, **attributes):
+    return {"attributes": {"state": name, **attributes}}
+
+
+class ScreenshotProcessingTests(StoreTestCase):
+    def test_only_placed_screenshots_count_as_ready(self):
+        for name, ready in (("ACTIVE", True), ("PARENT_PREPARE_FOR_SUBMISSION", True), ("PARENT_IN_REVIEW", True),
+                            ("ASSET_PROCESSING", False), ("PENDING", False), ("PARENT_FUTURE_STATE", False)):
+            with self.subTest(state=name):
+                self.store({"appAssetLibraryPlacements/ipad": state("ACTIVE"), "appAssetLibraryPlacements/iphone": state(name)})
+                self.assertEqual(ready, asc.screenshots_ready(["ipad", "iphone"]))
 
     def test_failed_processing_reports_the_apple_failure(self):
-        failed = {"state": "FAILED", "stateDetails": [{"description": "Invalid image"}]}
-        with patch.object(asc, "api", return_value={"attributes": failed}), \
-             self.assertRaisesRegex(SystemExit, "Invalid image"):
-            asc.wait_for_screenshots(["screenshot"])
+        self.store({"appAssetLibraryPlacements/iphone": state("FAILED", stateDetails=[{"description": "Invalid image"}])})
+        with self.assertRaisesRegex(SystemExit, "Invalid image"):
+            asc.screenshots_ready(["iphone"])
 
 
-def store_api(reads):
-    def api(method, path, data=None, **params):
-        if method == "GET":
-            return reads[path]
-
-    return patch.object(asc, "api", side_effect=api)
-
-
-def writes(api):
-    return [call.args for call in api.call_args_list if call.args[0] != "GET"]
-
-
-class RetryTests(unittest.TestCase):
+class RetryTests(StoreTestCase):
     def test_only_an_accepted_upload_of_this_exact_build_counts_as_uploaded(self):
-        for number, state, expected in (("57", "PROCESSING", True), ("57", "COMPLETE", True), ("57", "FAILED", False),
-                                        ("57", "AWAITING_UPLOAD", False), ("5", "COMPLETE", False)):
-            upload = {"attributes": {"cfBundleVersion": number, "state": {"state": state}}}
-            with self.subTest(number=number, state=state), store_api({"apps/app/buildUploads": [upload]}) as api:
-                self.assertEqual(expected, asc.uploaded("app", "1.3.2", "57"))
-                self.assertEqual("1.3.2", api.call_args.kwargs["filter[cfBundleShortVersionString]"])
+        for states, expected in ((["PROCESSING"], "true"), (["AWAITING_UPLOAD", "COMPLETE"], "true"), (["FAILED"], "false"), (["AWAITING_UPLOAD"], "false"), ([], "false")):
+            get = self.store({"apps/app/buildUploads": [{"attributes": {"state": {"state": name}}} for name in states]})
+            with self.subTest(states=states), patch("sys.stdout", new_callable=io.StringIO) as output:
+                asc.uploaded("app", "1.3.2", "57")
+                self.assertEqual(expected, output.getvalue().strip())
+                self.assertEqual(("1.3.2", "57"), tuple(get.call_args.kwargs[f"filter[{name}]"] for name in ("cfBundleShortVersionString", "cfBundleVersion")))
+
+    def test_a_rejected_upload_stops_with_apples_reason_unless_a_later_one_was_accepted(self):
+        rejected = {"attributes": {"state": {"state": "FAILED", "errors": [{"code": "90626"}]}}}
+        self.store({"builds": [], "apps/app/buildUploads": [rejected]})
+        with self.assertRaisesRegex(SystemExit, "90626"):
+            asc.processed_build("app", "1.3.2", "57")
+        self.store({"builds": iter([[], [{"id": "ready", "attributes": {"processingState": "VALID"}}]]),
+                    "apps/app/buildUploads": [{"attributes": {"state": {"state": "PROCESSING"}}}, rejected]})
+        self.assertEqual("ready", asc.processed_build("app", "1.3.2", "57"))
 
 
-def submission(identifier, version, state):
-    return {"id": identifier, "attributes": {"state": state},
-            "relationships": {"appStoreVersionForReview": {"data": version and {"type": "appStoreVersions", "id": version}}}}
+def submission(identifier, version, name):
+    return {"id": identifier, "attributes": {"state": name}, "relationships": {"appStoreVersionForReview": {"data": version and {"id": version}}}}
 
 
-def item(identifier, version, state):
-    return {"id": identifier, "attributes": {"state": state},
-            "relationships": {"appStoreVersion": {"data": {"type": "appStoreVersions", "id": version}}}}
+def item(identifier, version, name):
+    return {"id": identifier, "attributes": {"state": name}, "relationships": {"appStoreVersion": {"data": {"id": version}}}}
 
 
-LIVE = {"id": "live", "attributes": {"appVersionState": "READY_FOR_DISTRIBUTION", "versionString": "0.9.0"}}
+def draft(version, name):
+    return {"id": "draft", "attributes": {"versionString": version, "appVersionState": name}}
 
 
-def draft(version, state):
-    return {"id": "draft", "attributes": {"versionString": version, "appVersionState": state}}
-
-
-class ReviewPolicyTests(unittest.TestCase):
+class ReviewPolicyTests(StoreTestCase):
     def test_versions_in_review_are_left_untouched(self):
-        for state, tag, released in (
-            ("WAITING_FOR_REVIEW", "1.0.0", True),
-            ("IN_REVIEW", "1.0.1", True),
-            ("IN_REVIEW", "1.0.1", False),
-        ):
-            versions = [draft("1.0.0", state)]
-            if released:
-                versions.append(LIVE)
-            with self.subTest(state=state, tag=tag, released=released), store_api({"apps/app/appStoreVersions": versions}) as api:
-                self.assertEqual((None, released), asc.draft_version("app", tag))
-                self.assertEqual([], writes(api))
+        for name, tag, released in (("WAITING_FOR_REVIEW", "1.0.0", True), ("IN_REVIEW", "1.0.1", True), ("READY_FOR_REVIEW", "1.0.1", False)):
+            with self.subTest(state=name, tag=tag, released=released):
+                self.store({})
+                self.assertIsNone(asc.claim_draft("app", draft("1.0.0", name), tag, released))
+                self.assertEqual([], self.writes)
+
+    def test_a_tag_older_than_the_draft_stops(self):
+        with self.assertRaisesRegex(SystemExit, "1.10.0 is newer than 1.9.0"):
+            asc.claim_draft("app", draft("1.10.0", "PREPARE_FOR_SUBMISSION"), "1.9.0", True)
 
     def test_a_new_tag_only_removes_its_own_item_before_updating_the_draft(self):
-        removed = {"type": "reviewSubmissionItems", "id": "ours", "attributes": {"removed": True}}
-        update = {"versionString": "1.1.0", "releaseType": "MANUAL"}
-
-        def api(method, path, data=None, **params):
-            if method == "PATCH" and path == "appStoreVersions/draft":
-                self.assertEqual([], list(states))
-                return {"attributes": update}
-            if method != "GET":
-                return
-            if path == "appStoreVersions/draft":
-                return {"attributes": {"appVersionState": next(states)}}
-            return reads[path]
-
-        for state, version_states, expected in (
-            ("READY_FOR_REVIEW", ["PREPARE_FOR_SUBMISSION"], [("DELETE", "reviewSubmissionItems/ours")]),
-            ("UNRESOLVED_ISSUES", ["DEVELOPER_REJECTED"], [("PATCH", "reviewSubmissionItems/ours", removed)]),
+        for name, version_states, expected in (
+            ("READY_FOR_REVIEW", ["PREPARE_FOR_SUBMISSION"], [("DELETE", "reviewSubmissionItems/ours", None)]),
+            ("UNRESOLVED_ISSUES", ["DEVELOPER_REJECTED"], [("PATCH", "reviewSubmissionItems/ours", {"removed": True})]),
             ("CANCELING", ["IN_REVIEW", "DEVELOPER_REJECTED"], []),
         ):
-            states = iter(version_states)
-            reads = {
-                "apps/app/appStoreVersions": [draft("1.0.0", "READY_FOR_REVIEW"), LIVE],
-                "reviewSubmissions": [submission("review", "draft", state)],
-                "reviewSubmissions/review/items": [item("other", "event", "READY_FOR_REVIEW"), item("ours", "draft", "READY_FOR_REVIEW")],
-            }
-            with self.subTest(state=state), patch.object(asc, "api", side_effect=api) as requests, patch.object(asc.time, "sleep"):
-                self.assertEqual(("draft", True), asc.draft_version("app", "1.1.0"))
-                self.assertEqual(expected + [("PATCH", "appStoreVersions/draft", {
-                    "type": "appStoreVersions", "id": "draft", "attributes": update,
-                })], writes(requests))
+            states = iter([{"attributes": {"appVersionState": version_state}} for version_state in version_states])
+            with self.subTest(state=name):
+                self.store({
+                    "reviewSubmissions": [submission("review", "draft", name)],
+                    "reviewSubmissions/review/items": [item("other", "event", "READY_FOR_REVIEW"), item("ours", "draft", "READY_FOR_REVIEW")],
+                    "appStoreVersions/draft": states,
+                })
+                self.assertEqual("draft", asc.claim_draft("app", draft("1.0.0", "READY_FOR_REVIEW"), "1.1.0", True))
+                self.assertEqual([], list(states))
+                self.assertEqual(expected + [("PATCH", "appStoreVersions/draft", {"versionString": "1.1.0", "releaseType": "MANUAL"})], self.changes())
 
     def test_a_rejected_version_resolves_its_own_item_in_its_own_submission(self):
-        with store_api({
+        self.store({
             "reviewSubmissions": [submission("event", None, "UNRESOLVED_ISSUES"), submission("rejected", "version", "UNRESOLVED_ISSUES")],
             "reviewSubmissions/rejected/items": [item("other", "event-version", "REJECTED"), item("ours", "version", "REJECTED")],
-        }) as api:
-            asc.submit_for_review("app", "version", "0.14.3")
+        })
+        asc.submit_for_review("app", "version", "0.14.3")
         self.assertEqual([
-            ("PATCH", "reviewSubmissionItems/ours", {"type": "reviewSubmissionItems", "id": "ours", "attributes": {"resolved": True}}),
-            ("PATCH", "reviewSubmissions/rejected", {"type": "reviewSubmissions", "id": "rejected", "attributes": {"submitted": True}}),
-        ], writes(api))
+            ("PATCH", "reviewSubmissionItems/ours", {"resolved": True}),
+            ("PATCH", "reviewSubmissions/rejected", {"submitted": True}),
+        ], self.changes())
 
     def test_a_rerun_resumes_its_own_submission_instead_of_withdrawing_it(self):
-        with store_api({
-            "apps/app/appStoreVersions": [draft("0.14.3", "READY_FOR_REVIEW"), LIVE],
+        self.store({
             "reviewSubmissions": [submission("resolved", "draft", "UNRESOLVED_ISSUES")],
             "reviewSubmissions/resolved/items": [item("ours", "draft", "READY_FOR_REVIEW")],
-        }) as api:
-            self.assertEqual((None, True), asc.draft_version("app", "0.14.3"))
-        self.assertEqual([("PATCH", "reviewSubmissions/resolved", {
-            "type": "reviewSubmissions", "id": "resolved", "attributes": {"submitted": True},
-        })], writes(api))
+        })
+        self.assertIsNone(asc.claim_draft("app", draft("0.14.3", "READY_FOR_REVIEW"), "0.14.3", True))
+        self.assertEqual([("PATCH", "reviewSubmissions/resolved", {"submitted": True})], self.changes())
 
     def test_a_new_submission_carries_only_the_requested_version(self):
-        def api(method, path, data=None, **params):
-            if path == "reviewSubmissions" and method == "POST":
-                return {"id": "new"}
-            if path == "reviewSubmissions" and params["filter[state]"] == "READY_FOR_REVIEW":
-                return drafts
-            if path == "reviewSubmissions/event-draft/items":
-                return [item("event", "other", "READY_FOR_REVIEW")]
-            return []
-
-        for drafts in ([], [{"id": "event-draft"}]):
-            with self.subTest(drafts=drafts), patch.object(asc, "api", side_effect=api) as requests:
+        open_submissions = [submission("event-draft", None, "READY_FOR_REVIEW"), submission("empty", None, "READY_FOR_REVIEW")]
+        for available, used in ((open_submissions[:1], "new-1"), (open_submissions, "empty")):
+            with self.subTest(used=used):
+                self.store({
+                    "reviewSubmissions": available,
+                    "reviewSubmissions/event-draft/items": [item("event", "other", "READY_FOR_REVIEW")],
+                    "reviewSubmissions/empty/items": [],
+                })
                 asc.submit_for_review("app", "version", "0.14.3")
                 self.assertEqual([
-                    ("POST", "reviewSubmissions", ANY),
                     ("POST", "reviewSubmissionItems", {"type": "reviewSubmissionItems", "relationships": {
-                        "reviewSubmission": {"data": {"type": "reviewSubmissions", "id": "new"}},
+                        "reviewSubmission": {"data": {"type": "reviewSubmissions", "id": used}},
                         "appStoreVersion": {"data": {"type": "appStoreVersions", "id": "version"}},
                     }}),
-                    ("PATCH", "reviewSubmissions/new", {
-                        "type": "reviewSubmissions", "id": "new", "attributes": {"submitted": True},
-                    }),
-                ], writes(requests))
+                    ("PATCH", f"reviewSubmissions/{used}", {"type": "reviewSubmissions", "id": used, "attributes": {"submitted": True}}),
+                ], self.writes[-2:])
 
 
-class UploadCleanupTests(unittest.TestCase):
-    def test_a_failed_transfer_reclaims_its_reserved_image(self):
-        reservation = {"id": "reserved", "attributes": {"uploadOperations": [
-            {"url": "https://example.com/upload", "offset": 0, "length": 13, "method": "PUT", "requestHeaders": []}
-        ]}}
-        unplaced = {"relationships": {"placements": {"data": []}}}
+class AppStoreTests(StoreTestCase):
+    def test_a_later_version_replaces_the_screenshots_selects_the_build_and_goes_to_review(self):
+        self.store({
+            "apps/app/appStoreVersions": [draft("1.1.0", "PREPARE_FOR_SUBMISSION"), {"attributes": {"appVersionState": "READY_FOR_DISTRIBUTION"}}],
+            "appStoreVersions/draft/appStoreVersionLocalizations": [{"id": "english", "attributes": {"locale": "en-US"}}],
+            "apps/app/assetLibrary": {"id": "library"},
+            "appStoreVersionLocalizations/english/placements": [{"id": "old", "relationships": {"image": {"data": {"id": "old-image"}}}}],
+            "appAssetLibraryImages/old-image/placements": [],
+            "builds": iter([[], [{"id": "ready", "attributes": {"processingState": "VALID"}}]]),
+            "apps/app/buildUploads": [],
+            "appAssetLibraryPlacements/new-6": iter([state("PENDING"), state("ACTIVE")]),
+            "reviewSubmissions": [],
+        })
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / "display").mkdir()
-            (root / "display/01.png").write_bytes(b"fixture image")
-            responses = [{"id": "library"}, reservation, unplaced, None]
-            with patch.object(asc, "draft_version", return_value=("version", False)), \
-                 patch.object(asc, "apply_metadata"), patch.object(asc, "api", side_effect=responses) as api, \
-                 patch.object(asc, "send", side_effect=asc.RequestFailed("transfer failed")), \
-                 self.assertRaisesRegex(asc.RequestFailed, "transfer failed"):
-                asc.app_store("app", "1.3.2", "11", root / "metadata", root, "notes")
-            self.assertEqual([
-                ("POST", "appAssetLibraryImages", ANY),
-                ("DELETE", "appAssetLibraryImages/reserved"),
-            ], writes(api))
+            (root / "screenshots/PHONE").mkdir(parents=True)
+            (root / "screenshots/PHONE/01-home.png").write_bytes(b"image")
+            (root / "notes.md").write_text("- Faster.\n")
+            asc.app_store("app", "1.1.0", "57", root / "metadata", root / "screenshots", root / "notes.md")
+        self.assertEqual([
+            ("PATCH", "appStoreVersions/draft", {"releaseType": "MANUAL"}),
+            ("PATCH", "appStoreVersionLocalizations/english", {"whatsNew": "- Faster."}),
+            ("POST", "appAssetLibraryImages", {"fileName": "01-home.png", "fileSize": 5, "category": "APP_SCREENSHOTS_AND_PREVIEWS"}),
+            ("PATCH", "appAssetLibraryImages/new-3", {"uploaded": True}),
+            ("DELETE", "appAssetLibraryPlacements/old", None),
+            ("POST", "appAssetLibraryPlacements", {"placementType": "APP_SCREENSHOT", "placementGroup": "PHONE"}),
+            ("POST", "appAssetLibraryPlacementOrderingRequests", {"placementGroup": "PHONE"}),
+            ("DELETE", "appAssetLibraryImages/old-image", None),
+            ("PATCH", "appStoreVersions/draft/relationships/build", None),
+            ("POST", "reviewSubmissions", {"platform": "IOS"}),
+            ("POST", "reviewSubmissionItems", None),
+            ("PATCH", "reviewSubmissions/new-10", {"submitted": True}),
+        ], self.changes())
+        self.assertEqual({"type": "builds", "id": "ready"}, self.writes[8][2])
 
 
-class MetadataTests(unittest.TestCase):
+class MetadataTests(StoreTestCase):
     def test_only_changed_fields_are_sent_to_the_editable_localizations(self):
-        reads = {
+        self.store({
             "appStoreVersions/version/appStoreVersionLocalizations": [
                 {"id": "other", "attributes": {"locale": "fr-FR"}},
                 {"id": "text", "attributes": {"locale": "en-US", "description": "same", "keywords": "old"}},
             ],
             "apps/app/appInfos": [{"id": "info", "attributes": {"state": "PREPARE_FOR_SUBMISSION"}}],
-            "appInfos/info/appInfoLocalizations": [
-                {"id": "details", "attributes": {"locale": "en-US", "name": "Old", "subtitle": None}},
-            ],
-        }
-        with tempfile.TemporaryDirectory() as temporary, store_api(reads) as api:
-            locale = Path(temporary) / "en-US"
-            locale.mkdir()
-            (locale / "description.txt").write_text("same")
-            (locale / "keywords.txt").write_text("new")
-            (locale / "name.txt").write_text("App\n")
-            (locale / "subtitle.txt").write_text("Example")
-            (locale / "privacy_url.txt").write_text("https://example.com/privacy\n")
-            asc.apply_metadata("app", "version", Path(temporary), None)
-        self.assertCountEqual([
+            "appInfos/info/appInfoLocalizations": [{"id": "details", "attributes": {"locale": "en-US", "name": "Old", "subtitle": None}}],
+        })
+        self.apply({"description": "same", "keywords": "new", "name": "App\n", "subtitle": "Example", "privacy_url": "https://example.com/privacy\n"}, None)
+        self.assertEqual([
             ("PATCH", "appStoreVersionLocalizations/text", {"keywords": "new"}),
             ("PATCH", "appInfoLocalizations/details", {"name": "App", "subtitle": "Example", "privacyPolicyUrl": "https://example.com/privacy"}),
-        ], [(method, path, data["attributes"]) for method, path, data in writes(api)])
+        ], self.changes())
 
     def test_released_info_is_left_alone_when_updating_version_text_and_notes(self):
-        with tempfile.TemporaryDirectory() as temporary, store_api({
+        self.store({
             "appStoreVersions/version/appStoreVersionLocalizations": [
-                {"id": "loc", "attributes": {"locale": "en-US", "description": "old", "whatsNew": "old"}},
-            ],
+                {"id": "loc", "attributes": {"locale": "en-US", "description": "old", "whatsNew": "old"}}],
             "apps/app/appInfos": [{"id": "info", "attributes": {"state": "READY_FOR_DISTRIBUTION"}}],
-        }) as api:
+        })
+        self.apply({"description": "new", "name": "App"}, "Fixed it.")
+        self.assertEqual([("PATCH", "appStoreVersionLocalizations/loc", {"description": "new", "whatsNew": "Fixed it."})], self.changes())
+
+    def apply(self, texts, notes):
+        with tempfile.TemporaryDirectory() as temporary:
             locale = Path(temporary) / "en-US"
             locale.mkdir()
-            (locale / "description.txt").write_text("new")
-            (locale / "name.txt").write_text("App")
-            asc.apply_metadata("app", "version", Path(temporary), "Fixed it.")
-        self.assertEqual([("PATCH", "appStoreVersionLocalizations/loc", {
-            "type": "appStoreVersionLocalizations", "id": "loc", "attributes": {"description": "new", "whatsNew": "Fixed it."},
-        })], writes(api))
+            for name, text in texts.items():
+                (locale / f"{name}.txt").write_text(text)
+            asc.apply_metadata("app", "version", Path(temporary), notes)
 
 
-class TestFlightPolicyTests(unittest.TestCase):
-    def test_internal_testers_get_the_exact_build_once_processed_with_its_notes(self):
-        builds = iter([[], [{"id": "ready", "attributes": {"processingState": "VALID"}}]])
-
-        def api(method, path, data=None, **params):
-            if path == "builds":
-                self.assertEqual("app", params.get("filter[app]"))
-                self.assertEqual("1.3.2", params.get("filter[preReleaseVersion.version]"))
-                self.assertEqual("11.2", params.get("filter[version]"))
-                return next(builds)
-            if path == "betaGroups":
-                return []
-            if method == "GET":
-                self.assertEqual("builds/ready/betaBuildLocalizations", path)
-                return [{"id": "notes"}]
-
-        with patch.object(asc, "api", side_effect=api) as requests, patch.object(asc.time, "sleep"):
-            asc.testflight("app", "1.3.2", "11.2", "New feature")
-        self.assertEqual([("PATCH", "betaBuildLocalizations/notes", {
-            "type": "betaBuildLocalizations", "id": "notes", "attributes": {"whatsNew": "New feature"},
-        })], writes(requests))
-
-    def test_testflight_targets_external_groups_of_the_releasing_app(self):
-        with store_api({
-            "builds": [{"id": "ready", "attributes": {"processingState": "VALID"}}],
+class TestFlightTests(StoreTestCase):
+    def release(self, groups):
+        get = self.store({
+            "builds": iter([[], [{"id": "ready", "attributes": {"processingState": "VALID"}}]]),
+            "apps/app/buildUploads": [],
             "builds/ready/betaBuildLocalizations": [{"id": "notes"}],
-            "betaGroups": [{"id": "group", "attributes": {"name": "Beta"}}],
+            "betaGroups": groups,
             "builds/ready/buildBetaDetail": {"attributes": {"externalBuildState": "READY_FOR_BETA_SUBMISSION"}},
-        }) as api:
-            asc.testflight("app", "1.3.2", "11", "New feature")
-        groups = next(call for call in api.call_args_list if call.args == ("GET", "betaGroups"))
-        self.assertEqual("app", groups.kwargs["filter[app]"])
-        self.assertEqual("false", groups.kwargs["filter[isInternalGroup]"])
+        })
+        with tempfile.NamedTemporaryFile("w", suffix=".md") as notes:
+            notes.write("New feature")
+            notes.flush()
+            asc.testflight("app", "1.3.2", "11", notes.name)
+        return {call.args[0]: call.kwargs for call in get.call_args_list}
+
+    def test_internal_testers_get_the_exact_build_with_its_notes(self):
+        reads = self.release(groups=[])
+        self.assertEqual(("app", "1.3.2", "11"), tuple(reads["builds"][f"filter[{name}]"] for name in ("app", "preReleaseVersion.version", "version")))
+        self.assertEqual([("PATCH", "betaBuildLocalizations/notes", {"whatsNew": "New feature"})], self.changes())
+
+    def test_external_groups_of_the_releasing_app_get_a_beta_review(self):
+        reads = self.release(groups=[{"id": "group"}])
+        self.assertEqual({"filter[app]": "app", "filter[isInternalGroup]": "false"}, reads["betaGroups"])
         self.assertEqual([
             ("POST", "builds/ready/relationships/betaGroups", [{"type": "betaGroups", "id": "group"}]),
-            ("POST", "betaAppReviewSubmissions", {"type": "betaAppReviewSubmissions", "relationships": {
-                "build": {"data": {"type": "builds", "id": "ready"}},
-            }}),
-        ], [write for write in writes(api) if write[0] == "POST"])
+            ("POST", "betaAppReviewSubmissions", {"type": "betaAppReviewSubmissions", "relationships": {"build": {"data": {"type": "builds", "id": "ready"}}}}),
+        ], self.writes[1:])
 
 
-class AuthenticationTests(unittest.TestCase):
-    def run_requests(self, method, outcomes):
+    def test_a_build_apple_has_just_processed_is_offered_to_its_groups_until_it_is_found(self):
+        self.store({})
+        gone = asc.RequestFailed("POST", "builds", "with 404", 404)
+        with patch.object(asc, "write", side_effect=[gone, None]) as write:
+            asc.wait("The build", lambda: asc.add_to_groups("ready", [{"id": "group"}]))
+        self.assertEqual(2, write.call_count)
+
+
+class RequestTests(unittest.TestCase):
+    def requests(self, outcomes, call):
         requests = []
 
         def open_request(request, timeout):
-            requests.append((request.full_url, request.get_method(), request.get_header("Authorization")))
+            requests.append((request.get_method(), request.full_url, request.get_header("Authorization")))
             outcome = outcomes.pop(0)
             if isinstance(outcome, int):
-                error = urllib.error.HTTPError(request.full_url, outcome, "rejected", HTTPMessage(), io.BytesIO(b"invalid token"))
-                self.addCleanup(error.close)
-                raise error
+                raise urllib.error.HTTPError(request.full_url, outcome, "rejected", HTTPMessage(), io.BytesIO(b"reason"))
             return io.BytesIO(json.dumps(outcome).encode())
 
-        with patch.object(asc.urllib.request, "urlopen", side_effect=open_request), \
-             patch.object(asc, "token", side_effect=["first", "second", "refreshed"]):
+        tokens = (f"token-{number}" for number in range(9))
+        with patch.object(asc.urllib.request, "urlopen", open_request), patch.object(asc, "token", lambda: next(tokens)):
             try:
-                result = asc.api(method, "apps/app/buildUploads")
-            except asc.RequestFailed as error:
-                result = error
+                result = call()
+            except asc.RequestFailed as failure:
+                result = str(failure)
         return result, requests
 
-    def test_second_page_recovers_with_a_fresh_token_without_replaying_first_page(self):
-        next_url = asc.API + "apps/app/buildUploads?cursor=AZA&limit=200"
-        result, requests = self.run_requests("GET", [
-            {"data": [{"id": "first"}], "links": {"next": next_url}},
-            401,
-            {"data": [{"id": "second"}]},
-        ])
-        self.assertEqual([{"id": "first"}, {"id": "second"}], result)
-        self.assertEqual([
-            (asc.API + "apps/app/buildUploads", "GET", "Bearer first"),
-            (next_url, "GET", "Bearer second"),
-            (next_url, "GET", "Bearer refreshed"),
-        ], requests)
+    def test_a_rejected_page_is_read_again_with_a_fresh_token(self):
+        following = asc.API + "apps?cursor=AZA"
+        result, requests = self.requests([{"data": ["first"], "links": {"next": following}}, 401, {"data": ["second"]}], lambda: asc.get("apps"))
+        self.assertEqual(["first", "second"], result)
+        self.assertEqual([("GET", asc.API + "apps", "Bearer token-0"), ("GET", following, "Bearer token-1"), ("GET", following, "Bearer token-2")], requests)
 
-    def test_persistent_authentication_failure_stops_after_one_refresh(self):
-        result, requests = self.run_requests("GET", [401, 401, {"data": []}])
-        self.assertIsInstance(result, asc.RequestFailed)
-        self.assertIn("401", str(result))
-        self.assertIn("invalid token", str(result))
-        self.assertEqual(2, len(requests))
+    def test_only_requests_that_are_safe_to_repeat_are_repeated(self):
+        for method, path, status, attempts in (
+            ("GET", "apps", 401, 6), ("GET", "apps", 403, 1), ("GET", "apps", 500, 6), ("PATCH", "apps", 401, 6), ("DELETE", "apps", 503, 6),
+            ("POST", "apps", 401, 6), ("POST", "apps", 500, 1), ("POST", "apps", 429, 6), ("POST", "builds/1/relationships/betaGroups", 500, 6),
+        ):
+            with self.subTest(method=method, path=path, status=status):
+                failure, requests = self.requests([status] * 6, lambda: asc.send(method, asc.API + path))
+                self.assertIn(f"{status}: reason", failure)
+                self.assertEqual(attempts, len(requests))
 
-    def test_writes_and_forbidden_reads_are_not_retried(self):
-        for method, status in (("POST", 401), ("PATCH", 401), ("DELETE", 401), ("PUT", 401), ("GET", 403)):
-            with self.subTest(method=method, status=status):
-                result, requests = self.run_requests(method, [status, {"data": []}])
-                self.assertIsInstance(result, asc.RequestFailed)
-                self.assertIn(str(status), str(result))
-                self.assertEqual(1, len(requests))
+    def test_a_deletion_whose_target_is_gone_is_done(self):
+        result, _ = self.requests([404], lambda: asc.send("DELETE", asc.API + "apps"))
+        self.assertEqual(b"", result)
 
-    def test_unsigned_and_other_origin_requests_never_receive_an_apple_token(self):
-        for url, headers in ((asc.API + "apps", {}), ("https://example.com/upload", {"Authorization": "Bearer upload"})):
-            error = urllib.error.HTTPError(url, 401, "rejected", HTTPMessage(), io.BytesIO(b"invalid"))
-            with self.subTest(url=url), \
-                 patch.object(asc.urllib.request, "urlopen", side_effect=error) as opener, \
-                 patch.object(asc, "token", side_effect=AssertionError("Do not sign upload requests")):
-                with self.assertRaisesRegex(asc.RequestFailed, "401"):
-                    asc.send(urllib.request.Request(url, headers=headers))
-                self.assertEqual(1, opener.call_count)
+    def test_upload_requests_never_receive_an_apple_token(self):
+        _, requests = self.requests([{}], lambda: asc.send("PUT", "https://example.com/upload", b"image", {}))
+        self.assertEqual([("PUT", "https://example.com/upload", None)], requests)
