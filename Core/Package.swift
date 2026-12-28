@@ -7,6 +7,5 @@ let package = Package(
     targets: [
         .target(name: "StarterCore"),
         .testTarget(name: "StarterCoreTests", dependencies: ["StarterCore"]),
-    ],
-    swiftLanguageModes: [.v6]
+    ]
 )

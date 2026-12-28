@@ -91,7 +91,7 @@ jobs:
           key: &simulators-key simulators-${{ hashFiles('.xcode-version') }}
       - run: killall -9 com.apple.CoreSimulator.CoreSimulatorService || true
         if: runner.environment == 'github-hosted'
-      - run: Apple/AppStore/capture app-store ${{ runner.environment == 'github-hosted' && '--keep-simulators' || '' }}
+      - run: Apple/AppStore/capture app-store
       - name: Name the screenshots after the files they show
         id: tree
         run: echo "hash=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
@@ -109,9 +109,11 @@ jobs:
         with:
           path: *simulators
           key: *simulators-key
-      - name: Remove capture output
+      - name: Remove capture output and stop a simulator a failed capture left running
         if: always()
-        run: rm -rf .local
+        run: |
+          rm -rf .local
+          Apple/AppStore/capture stop
 
   scripts:
     needs: earlier

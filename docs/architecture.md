@@ -65,45 +65,31 @@
   take seconds. An unprivileged archive job handing its archive to the
   privileged one would overlap the CI wait at the cost of an artifact transfer;
   measure that before adding it.
-- **One exact upload.** The `numbers` job reserves one above the largest
-  first component across all uploaded builds and pending uploads, accepting
-  Apple's one to three numeric components; a failed-jobs rerun keeps that
-  reservation. The serialized TestFlight job injects a number at or above it
-  into the archive,
-  and disables Xcode's export renumbering. Both App Store Connect jobs consume
-  the job output and filter that exact build. A first attempt always uploads,
-  because App Store Connect can hold older builds of the same version (it
-  treats 1.0 and 1.0.0 as one version). GitHub's step history fences any
-  earlier attempt that started the upload: reuse its build, at or above the
-  reservation with its full build number, and skip archiving, signing and
-  uploading, or wait up to 15 minutes for Apple's list to show it, then fail
-  rather than upload again.
-  The upload has its own named step so a failed entitlement check creates no
-  uncertainty. A stored fence artifact would expire and duplicate Apple's
-  build inventory; selecting a fresh number on every retry could send testers
-  a duplicate after a lost upload acknowledgement.
+- **Build numbers from the commit count.** Apple requires a build number to be
+  unique within one iOS version, not across versions: 1,805 uploads in this
+  account include many accepted lower numbers under a newer version, and no
+  version and number accepted twice. `git rev-list --count` is the same in
+  every attempt, so a rerun asks Apple for exactly its own build and a second
+  upload can only be refused. Reserving the next number from Apple's list
+  needed another job, a record of which attempt had started uploading and a
+  15-minute wait, and rerunning all jobs after an upload never found it. A Mac
+  app needs numbers that rise across versions; one with higher numbers already
+  in the store adds a constant.
 - **Upload the checked export.** One cloud-signed export is checked and
   uploaded with `altool`. Exporting again with `destination` `upload` signed
   a second time, about 2.5 minutes on hosted runners in RemoteCoder's iOS
   release, and shipped bytes nobody checked.
-- **Owned screenshot reservations.** Every reserved image ID is queued before
-  transfer. Uploads and placement share one cleanup scope; workers finish
-  before cleanup deletes any unplaced reservations. This also covers failures
-  during transfer, which previously escaped cleanup.
-- **Confirm screenshot readiness.** Apple returns both the live `ACTIVE`
-  placement state and the documented parent review states. Only those finish
-  preparation; `FAILED` reports Apple's details, and every other state waits
-  within the existing 40-minute bound, with the last states in a timeout.
-  Treating every state except `ASSET_PROCESSING` as ready let a `PENDING`
-  iPhone placement pass while its image was still processing.
+- **Confirm screenshot readiness.** Only Apple's `ACTIVE` and documented parent
+  review states finish preparation. Treating every state except
+  `ASSET_PROCESSING` as ready let a `PENDING` iPhone placement pass while its
+  image was still processing.
 - **Real Simulator screenshots, driven by the app.** The Debug capture root
   reaches each catalog case through the app's real root and navigation using
   deterministic fixtures. It waits for consecutive matching drawn frames and
   signals the driver, which captures the Simulator with its system chrome and
   presented sheets. The app loads the PNG and encodes the thumbnail concurrently
-  while clearing the root before the next case. The driver pins the status bar,
-  applies and restores appearance, bounds the handshake and terminates failed
-  launches. In-app window snapshots omit system UI; UI tests add a runner and
+  while clearing the root before the next case. The driver sets the appearance
+  and status bar, bounds the whole capture and terminates failed launches. In-app window snapshots omit system UI; UI tests add a runner and
   navigation overhead. This handshake keeps one catalog and one launch while
   preserving fidelity. Animated and clock-driven fixtures must be frozen;
   otherwise frame stability cannot prove readiness. A screen whose asynchronous
@@ -126,30 +112,20 @@
   `ImageRenderer.render` into its own Core Graphics bitmap: on hosted runners
   `ImageRenderer.cgImage` returned fully transparent images in four of five of
   AgenTTY's CI captures.
-- **Check the same files once.** A CI run is identified by the Git tree it
-  tested, workflow and scripts included, so a merge whose result equals the pull
-  request's reuses that green run. Only a successful `ci.yml` run whose head is
-  in this repository counts, never a fork's. The three merges of 25–27 December
-  2026 each had the pull request's tree and still checked it again on `main`, for
-  9.5 to 20.5 minutes. Path filters save less and miss inputs they do not list.
-  A public repository's push to `main` still runs in full while no simulator
-  cache exists, because only `main` can save the one every branch restores.
-- **Release CI's screenshots.** CI has captured the App Store screens from the
-  tag's files before `admit` passes, so the release downloads those images
-  instead of capturing them again on a hosted Mac, which took 4 to 15 minutes per
-  release in Unpack and Mumla. `admit` stops a release whose images have expired
-  before it uploads anything; rerunning all jobs of that CI run captures them
-  again.
-- **One fresh simulator at a time.** `capture app-store` builds, then
-  creates, boots, installs and captures each display in turn, and prints each
-  phase's seconds. On hosted runners nearly all of a capture is the new
-  simulator settling after its first boot. Booting beside the build starved
-  the build, and capturing both displays at once exceeded the capture
-  deadline. Setting the appearance before the deadline starts waits out the
-  settling, so it stays. Hosted CI passes `--keep-simulators`, which reuses the
-  shared preview simulators that a push to main left settled in the Actions
-  cache. Deleting the simulator discards its appearance and
-  status bar, so only the shared preview simulator restores them.
+- **Capture beside the build.** The release's `screenshots` job needs only
+  `admit`, holds no credentials and hands its slides to `app-store` as an
+  artifact, so App Review waits for neither a capture after TestFlight nor a Mac
+  for the App Store Connect calls. It adds one hosted macOS job beside
+  `testflight` for the length of a capture.
+- **App Store captures on the same simulators, one at a time.** `capture
+  app-store` builds, then captures each display and shuts its simulator down.
+  Hosted CI keeps the simulators a push to main left settled in the Actions
+  cache, because nearly all of a hosted capture is a new simulator settling;
+  the release restores no cache, so its images come from new ones. Disposable
+  simulators for local captures needed a second lifecycle for screens that
+  come from fixtures anyway. Booting beside the build starved the build, and
+  capturing both displays at once exceeded the deadline. Setting the
+  appearance before the deadline starts waits out the settling.
 - **Freshness from the incremental build.** Every round runs `xcodebuild`
   instead of skipping it on a hash of chosen source files. Such a stamp misses
   inputs it does not list, such as the package lock, assets and the Xcode

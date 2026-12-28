@@ -21,6 +21,7 @@ jobs:
     outputs:
       notes: ${{ steps.tag.outputs.notes }}
       screenshots-run: ${{ steps.screenshots.outputs.run }}
+      build: ${{ steps.number.outputs.build }}
     env:
       VERSION: ${{ github.ref_name }}
     steps:
@@ -35,6 +36,12 @@ jobs:
         run: |
           notes=$(scripts/release-tag admit "$VERSION")
           { echo 'notes<<END_OF_NOTES'; echo "$notes"; echo END_OF_NOTES; } >> "$GITHUB_OUTPUT"
+
+      - name: Number the build by the commits behind it
+        id: number
+        run: |
+          build=$(git rev-list --count HEAD)
+          echo "build=$build" >> "$GITHUB_OUTPUT"
 
       - name: Wait for CI to pass on this commit
         timeout-minutes: 35
@@ -63,14 +70,14 @@ jobs:
           [[ -n $run ]] || { echo "::error::CI's screenshots of $GITHUB_SHA have expired; rerun all jobs of its CI run on main, then this job."; exit 1; }
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
-  numbers:
+  testflight:
     needs: admit
-    runs-on: ubuntu-24.04
+    runs-on: xcode-27
     environment: testflight
-    timeout-minutes: 10
-    outputs:
-      build: ${{ steps.reserve.outputs.build }}
+    concurrency: testflight
+    timeout-minutes: 60
     env: &store
+      BUILD_NUMBER: ${{ needs.admit.outputs.build }}
       VERSION: ${{ github.ref_name }}
       APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
       APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
@@ -90,31 +97,7 @@ jobs:
           printf '%s' "${APP_STORE_CONNECT_KEY:?Set the APP_STORE_CONNECT_KEY secret of the testflight environment.}" > "$RUNNER_TEMP/AuthKey.p8"
           echo "APP_STORE_CONNECT_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
 
-      - name: Check the version and reserve the next global build number
-        id: reserve
-        run: |
-          scripts/app-store-connect check-version "$VERSION"
-          build=$(scripts/app-store-connect next-build-number)
-          echo "build=$build" >> "$GITHUB_OUTPUT"
-
-  testflight:
-    needs: [admit, numbers]
-    runs-on: xcode-27
-    environment: testflight
-    concurrency: testflight
-    outputs:
-      build: ${{ steps.build.outputs.number }}
-    timeout-minutes: 60
-    permissions:
-      actions: read
-      contents: read
-    env: *store
-    steps:
-      - *checkout
-
       - run: scripts/select-xcode
-
-      - *store-key
 
       - name: Configure
         env:
@@ -126,34 +109,15 @@ jobs:
             "$DEVELOPMENT_TEAM" "$APP_BUNDLE_ID" > Apple/Config/Local.xcconfig
           plutil -insert teamID -string "$DEVELOPMENT_TEAM" Apple/Config/ExportOptions.plist
 
-      - name: Check whether an earlier attempt started uploading
-        id: fence
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Check whether an earlier attempt already uploaded this build
+        id: earlier
+        if: github.run_attempt > 1
         run: |
-          fenced=false
-          for ((attempt = 1; attempt < GITHUB_RUN_ATTEMPT; attempt++)); do
-            started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$attempt/jobs" \
-              --jq '[.jobs[] | select(.name == "testflight") | .steps[] | select(.name == "Upload to TestFlight" and .conclusion != "skipped" and .started_at != null)] | length')
-            (( started == 0 )) || fenced=true
-          done
-          echo "fenced=$fenced" >> "$GITHUB_OUTPUT"
-
-      - name: Select the build number, or the build an earlier attempt uploaded
-        id: build
-        env:
-          FENCED: ${{ steps.fence.outputs.fenced }}
-          RESERVED: ${{ needs.numbers.outputs.build }}
-        run: |
-          result=$(scripts/app-store-connect build-number "$VERSION" "$RESERVED" "$([[ $FENCED == true ]] && echo fenced || echo open)")
-          read -r number state <<< "$result"
-          echo "number=$number" >> "$GITHUB_OUTPUT"
-          echo "uploaded=$([[ $state == uploaded ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          uploaded=$(scripts/app-store-connect uploaded "$VERSION" "$BUILD_NUMBER")
+          echo "uploaded=$uploaded" >> "$GITHUB_OUTPUT"
 
       - name: Archive
-        if: steps.build.outputs.uploaded != 'true'
-        env:
-          BUILD_NUMBER: ${{ steps.build.outputs.number }}
+        if: steps.earlier.outputs.uploaded != 'true'
         run: |
           scripts/xcodebuild "$RUNNER_TEMP/build" archive -configuration Release \
             -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/Starter.xcarchive" \
@@ -162,10 +126,8 @@ jobs:
 
       # Apps with a server wait here for the deployed server to run this version, as Lykta does.
 
-      - name: Export and check the signatures, entitlements and versions
-        if: steps.build.outputs.uploaded != 'true'
-        env:
-          BUILD_NUMBER: ${{ steps.build.outputs.number }}
+      - name: Export and check the entitlements
+        if: steps.earlier.outputs.uploaded != 'true'
         run: |
           for attempt in 1 2; do
             rm -rf "$RUNNER_TEMP/export"
@@ -184,7 +146,7 @@ jobs:
           scripts/sign-bundles check "$RUNNER_TEMP/check/Payload/Starter.app" "$VERSION" "$BUILD_NUMBER"
 
       - name: Upload to TestFlight
-        if: steps.build.outputs.uploaded != 'true'
+        if: steps.earlier.outputs.uploaded != 'true'
         run: |
           xcrun altool --upload-app --type ios --file "$RUNNER_TEMP/export/Starter.ipa" \
             --api-key "$APP_STORE_CONNECT_KEY_ID" --api-issuer "$APP_STORE_CONNECT_ISSUER_ID" --p8-file-path "$APP_STORE_CONNECT_KEY_PATH"
@@ -202,7 +164,6 @@ jobs:
 
       - name: Submit the build for TestFlight review
         env:
-          BUILD_NUMBER: ${{ needs.testflight.outputs.build }}
           NOTES: ${{ needs.admit.outputs.notes }}
         run: |
           printf '%s\n' "${NOTES:?}" > "$RUNNER_TEMP/notes.md"
@@ -217,9 +178,7 @@ jobs:
     permissions:
       actions: read
       contents: read
-    env:
-      VERSION: ${{ github.ref_name }}
-      BUILD_NUMBER: ${{ needs.testflight.outputs.build }}
+    env: *store
     steps:
       - *checkout
 
@@ -235,7 +194,6 @@ jobs:
 
       - name: Prepare the App Store version
         env:
-          BUILD_NUMBER: ${{ needs.testflight.outputs.build }}
           NOTES: ${{ needs.admit.outputs.notes }}
         run: |
           printf '%s\n' "${NOTES:?}" > "$RUNNER_TEMP/notes.md"
