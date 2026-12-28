@@ -10,50 +10,72 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def run(*args):
-    return subprocess.run(args, capture_output=True, check=True).stdout
+def codesign(*arguments):
+    return subprocess.run(["codesign", *map(str, arguments)], capture_output=True, check=True)
 
 
-def main(mode, app):
-    bundles = json.loads((ROOT / "Apple/Config/entitlements.json").read_text())
-    shipped = {"."} | {str(p.relative_to(app)) for pattern in ("*.app", "*.appex") for p in app.rglob(pattern)}
-    if set(bundles) != shipped:
+def deepest_first(paths):
+    return sorted(paths, key=lambda path: len(path.parts), reverse=True)
+
+
+def frameworks(app):
+    return deepest_first(app.rglob("*.framework"))
+
+
+def claimed_entitlements(app):
+    sources = json.loads((ROOT / "Apple/Config/entitlements.json").read_text())
+    shipped = {"."} | {str(path.relative_to(app)) for pattern in ("*.app", "*.appex") for path in app.rglob(pattern)}
+    if set(sources) != shipped:
         raise SystemExit(f"The entitlement map must cover exactly the app bundles: {sorted(shipped)}")
-    frameworks = sorted(app.rglob("*.framework"), key=lambda path: len(path.parts), reverse=True)
-    if mode == "sign":
-        for framework in frameworks:
-            run("codesign", "--force", "--sign", "-", str(framework))
-    else:
-        for framework in frameworks:
-            signature = subprocess.run(["codesign", "-dvv", str(framework)], capture_output=True, text=True).stderr
-            if "Authority=Apple Distribution" not in signature:
-                raise SystemExit(f"Exported {framework.name} is not signed with the distribution certificate:\n{signature}")
-    for bundle, source in sorted(bundles.items(), key=lambda item: len(Path(item[0]).parts), reverse=True):
-        path = app / bundle
-        wanted = {}
-        if source is not None:
-            text = (ROOT / source).read_text().replace("$(APP_BUNDLE_ID)", os.environ["APP_BUNDLE_ID"])
-            if "$(" in text:
-                raise SystemExit(f"Resolve unsupported build-setting substitutions in {source}.")
-            wanted = plistlib.loads(text.encode())
-        if mode == "sign":
-            with tempfile.NamedTemporaryFile(suffix=".entitlements") as file:
-                file.write(plistlib.dumps(wanted))
-                file.flush()
-                run("codesign", "--force", "--sign", "-", "--entitlements", file.name, str(path))
-        else:
-            actual = plistlib.loads(run("codesign", "-d", "--entitlements", "-", "--xml", str(path)))
-            if "aps-environment" in wanted:
-                wanted["aps-environment"] = "production"
-            missing = {key: value for key, value in wanted.items() if actual.get(key) != value}
-            if missing:
-                raise SystemExit(f"Exported {bundle} lost required entitlements: {missing}")
+    return {bundle: read_entitlements(sources[str(bundle)]) for bundle in deepest_first(map(Path, sources))}
+
+
+def read_entitlements(source):
+    if source is None:
+        return {}
+    text = (ROOT / source).read_text().replace("$(APP_BUNDLE_ID)", os.environ["APP_BUNDLE_ID"])
+    if "$(" in text:
+        raise SystemExit(f"Resolve unsupported build-setting substitutions in {source}.")
+    return plistlib.loads(text.encode())
+
+
+def sign(app):
+    claimed = claimed_entitlements(app)
+    for framework in frameworks(app):
+        codesign("--force", "--sign", "-", framework)
+    for bundle, entitlements in claimed.items():
+        with tempfile.NamedTemporaryFile(suffix=".entitlements") as file:
+            file.write(plistlib.dumps(entitlements))
+            file.flush()
+            codesign("--force", "--sign", "-", "--entitlements", file.name, app / bundle)
+
+
+def check(app, version, build):
+    for framework in frameworks(app):
+        signature = codesign("-dvv", framework).stderr.decode()
+        if "Authority=Apple Distribution" not in signature:
+            raise SystemExit(f"Exported {framework.name} is not signed with the distribution certificate:\n{signature}")
+    for bundle, claimed in claimed_entitlements(app).items():
+        info = plistlib.loads((app / bundle / "Info.plist").read_bytes())
+        shipped = info["CFBundleShortVersionString"], info["CFBundleVersion"]
+        if shipped != (version, build):
+            raise SystemExit(f"Exported {bundle} carries version and build {shipped} instead of {(version, build)}.")
+        actual = plistlib.loads(codesign("-d", "--entitlements", "-", "--xml", app / bundle).stdout)
+        if "aps-environment" in claimed:
+            claimed["aps-environment"] = "production"
+        missing = {key: value for key, value in claimed.items() if actual.get(key) != value}
+        if missing:
+            raise SystemExit(f"Exported {bundle} lost required entitlements: {missing}")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in {"sign", "check"}:
-        raise SystemExit("Usage: scripts/sign-bundles sign|check APP")
+    operation, *arguments = sys.argv[1:] or [""]
     try:
-        main(sys.argv[1], Path(sys.argv[2]))
+        if operation == "sign" and len(arguments) == 1:
+            sign(Path(arguments[0]))
+        elif operation == "check" and len(arguments) == 3:
+            check(Path(arguments[0]), *arguments[1:])
+        else:
+            raise SystemExit("Usage: scripts/sign-bundles sign APP\n       scripts/sign-bundles check APP VERSION BUILD")
     except subprocess.CalledProcessError as error:
         raise SystemExit(error.stderr.decode())

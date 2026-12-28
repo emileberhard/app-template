@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+import re
+import subprocess
+import sys
+
+VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+
+
+def git(*arguments):
+    return subprocess.run(["git", *arguments], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+
+
+def newest():
+    return max(filter(VERSION.fullmatch, git("tag", "--list").splitlines()), key=lambda tag: tuple(map(int, tag.split("."))))
+
+
+def admit(version):
+    tag = f"refs/tags/{version}"
+    if not VERSION.fullmatch(version):
+        sys.exit(f"{version} is not MAJOR.MINOR.PATCH.")
+    if git("cat-file", "-t", tag) != "tag":
+        sys.exit("Release tags must be annotated.")
+    if not git("for-each-ref", "--contains", tag, "refs/remotes/origin/main"):
+        sys.exit(f"{version} is not on main.")
+    if newest() != version:
+        sys.exit(f"{newest()} is newer than {version}.")
+    notes = git("for-each-ref", "--format=%(contents)", tag).removesuffix(git("for-each-ref", "--format=%(contents:signature)", tag)).strip()
+    if not notes or not all(re.match(r"- \S", line) for line in notes.splitlines() if line):
+        sys.exit(f"The {version} tag message must be a list of user-visible changes, every line starting with \"- \".")
+    return notes
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["newest"]:
+        print(newest())
+    elif len(sys.argv) == 3 and sys.argv[1] == "admit":
+        print(admit(sys.argv[2]))
+    else:
+        sys.exit("Usage: scripts/release-tag admit VERSION\n       scripts/release-tag newest")

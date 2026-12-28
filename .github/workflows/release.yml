@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   admit:
     runs-on: ubuntu-24.04
@@ -14,21 +18,22 @@ jobs:
     permissions:
       actions: read
       contents: read
+    outputs:
+      notes: ${{ steps.tag.outputs.notes }}
     env:
       VERSION: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout-history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check that this is the newest version on main
+      - name: Check that this is the newest version on main and read its notes
+        id: tag
         run: |
-          [[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "::error::$VERSION is not MAJOR.MINOR.PATCH."; exit 1; }
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$VERSION is not on main."; exit 1; }
-          [[ $(git cat-file -t "refs/tags/$VERSION") == tag ]] || { echo "::error::Release tags must be annotated."; exit 1; }
-          newest=$(git tag --list | grep -E '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -1)
-          [[ $newest == "$VERSION" ]] || { echo "::error::$newest is newer than $VERSION."; exit 1; }
+          notes=$(scripts/release-tag admit "$VERSION")
+          { echo 'notes<<END_OF_NOTES'; echo "$notes"; echo END_OF_NOTES; } >> "$GITHUB_OUTPUT"
 
       - name: Wait for CI to pass on this commit
         timeout-minutes: 35
@@ -55,29 +60,32 @@ jobs:
     timeout-minutes: 10
     outputs:
       build: ${{ steps.reserve.outputs.build }}
+    env: &store
+      VERSION: ${{ github.ref_name }}
+      APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
+      APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+      APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Reserve the next global build number
-        id: reserve
+      - &store-key
+        name: Write the App Store Connect key
         env:
-          VERSION: ${{ github.ref_name }}
-          APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
           APP_STORE_CONNECT_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
-          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
         run: |
           umask 077
-          printf '%s' "$APP_STORE_CONNECT_KEY" > "$APP_STORE_CONNECT_KEY_PATH"
-          scripts/app-store-connect check-version "$VERSION"
-          echo "build=$(scripts/app-store-connect next-build-number)" >> "$GITHUB_OUTPUT"
+          printf '%s' "${APP_STORE_CONNECT_KEY:?Set the APP_STORE_CONNECT_KEY secret of the testflight environment.}" > "$RUNNER_TEMP/AuthKey.p8"
+          echo "APP_STORE_CONNECT_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
 
-      - name: Remove credentials
-        if: always()
-        run: rm -f "$RUNNER_TEMP/AuthKey.p8"
+      - name: Check the version and reserve the next global build number
+        id: reserve
+        run: |
+          scripts/app-store-connect check-version "$VERSION"
+          build=$(scripts/app-store-connect next-build-number)
+          echo "build=$build" >> "$GITHUB_OUTPUT"
 
   testflight:
     needs: [admit, numbers]
@@ -90,28 +98,23 @@ jobs:
     permissions:
       actions: read
       contents: read
-    env:
-      VERSION: ${{ github.ref_name }}
+    env: *store
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
 
       - run: scripts/select-xcode
+
+      - *store-key
 
       - name: Configure
         env:
           DEVELOPMENT_TEAM: ${{ vars.DEVELOPMENT_TEAM }}
-          APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
-          APP_STORE_CONNECT_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
         run: |
           : "${DEVELOPMENT_TEAM:?Set the DEVELOPMENT_TEAM environment variable.}"
           : "${APP_BUNDLE_ID:?Set the APP_BUNDLE_ID environment variable.}"
           printf 'DEVELOPMENT_TEAM = %s\nAPP_BUNDLE_ID = %s\n' \
             "$DEVELOPMENT_TEAM" "$APP_BUNDLE_ID" > Apple/Config/Local.xcconfig
           plutil -insert teamID -string "$DEVELOPMENT_TEAM" Apple/Config/ExportOptions.plist
-          umask 077
-          printf '%s' "$APP_STORE_CONNECT_KEY" > "$RUNNER_TEMP/AuthKey.p8"
 
       - name: Check whether an earlier attempt started uploading
         id: fence
@@ -129,10 +132,6 @@ jobs:
       - name: Select the build number, or the build an earlier attempt uploaded
         id: build
         env:
-          APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
-          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
           FENCED: ${{ steps.fence.outputs.fenced }}
           RESERVED: ${{ needs.numbers.outputs.build }}
         run: |
@@ -141,40 +140,28 @@ jobs:
           echo "number=$number" >> "$GITHUB_OUTPUT"
           echo "uploaded=$([[ $state == uploaded ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
-      - name: Fetch the locked packages
-        if: steps.build.outputs.uploaded != 'true'
-        timeout-minutes: 15
-        run: xcodebuild -resolvePackageDependencies -project Apple/Starter.xcodeproj -scheme Starter -onlyUsePackageVersionsFromResolvedFile
-
       - name: Archive
         if: steps.build.outputs.uploaded != 'true'
         env:
           BUILD_NUMBER: ${{ steps.build.outputs.number }}
-          APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
         run: |
-          xcodebuild archive -quiet -project Apple/Starter.xcodeproj -scheme Starter -configuration Release \
+          scripts/xcodebuild "$RUNNER_TEMP/build" archive -configuration Release \
             -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/Starter.xcarchive" \
-            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
-            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO
-          app="$RUNNER_TEMP/Starter.xcarchive/Products/Applications/Starter.app"
-          scripts/sign-bundles sign "$app"
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" CODE_SIGNING_ALLOWED=NO
+          scripts/sign-bundles sign "$RUNNER_TEMP/Starter.xcarchive/Products/Applications/Starter.app"
 
       # Apps with a server wait here for the deployed server to run this version, as Lykta does.
 
-      - name: Export and check the entitlements
+      - name: Export and check the signatures, entitlements and versions
         if: steps.build.outputs.uploaded != 'true'
         env:
-          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           BUILD_NUMBER: ${{ steps.build.outputs.number }}
-          APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
         run: |
-          set -o pipefail
           for attempt in 1 2; do
             rm -rf "$RUNNER_TEMP/export"
             if xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Starter.xcarchive" -exportPath "$RUNNER_TEMP/export" \
               -exportOptionsPlist Apple/Config/ExportOptions.plist -allowProvisioningUpdates \
-              -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" \
+              -authenticationKeyPath "$APP_STORE_CONNECT_KEY_PATH" -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID" \
               2>&1 | tee "$RUNNER_TEMP/export.log"; then
               break
             fi
@@ -184,48 +171,31 @@ jobs:
             echo "::warning::Apple's signing service dropped the connection; exporting once more."
           done
           unzip -q "$RUNNER_TEMP/export/Starter.ipa" -d "$RUNNER_TEMP/check"
-          app="$RUNNER_TEMP/check/Payload/Starter.app"
-          scripts/sign-bundles check "$app"
-          find "$app" \( -name '*.app' -o -name '*.appex' \) -print0 | while IFS= read -r -d '' bundle; do
-            shipped="$(plutil -extract CFBundleShortVersionString raw "$bundle/Info.plist") $(plutil -extract CFBundleVersion raw "$bundle/Info.plist")"
-            [[ $shipped == "$VERSION $BUILD_NUMBER" ]] || { echo "::error::$bundle carries $shipped instead of $VERSION $BUILD_NUMBER."; exit 1; }
-          done
+          scripts/sign-bundles check "$RUNNER_TEMP/check/Payload/Starter.app" "$VERSION" "$BUILD_NUMBER"
 
       - name: Upload to TestFlight
         if: steps.build.outputs.uploaded != 'true'
-        env:
-          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
         run: |
           xcrun altool --upload-app --type ios --file "$RUNNER_TEMP/export/Starter.ipa" \
-            --api-key "$KEY_ID" --api-issuer "$ISSUER_ID" --p8-file-path "$RUNNER_TEMP/AuthKey.p8"
+            --api-key "$APP_STORE_CONNECT_KEY_ID" --api-issuer "$APP_STORE_CONNECT_ISSUER_ID" --p8-file-path "$APP_STORE_CONNECT_KEY_PATH"
 
   testflight-review:
-    needs: testflight
+    needs: [admit, testflight]
     runs-on: ubuntu-24.04
     environment: testflight
     timeout-minutes: 45
-    env:
-      VERSION: ${{ github.ref_name }}
-      BUILD_NUMBER: ${{ needs.testflight.outputs.build }}
+    env: *store
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
+
+      - *store-key
 
       - name: Submit the build for TestFlight review
         env:
-          GH_TOKEN: ${{ github.token }}
-          APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
-          APP_STORE_CONNECT_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
-          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
+          BUILD_NUMBER: ${{ needs.testflight.outputs.build }}
+          NOTES: ${{ needs.admit.outputs.notes }}
         run: |
-          umask 077
-          printf '%s' "$APP_STORE_CONNECT_KEY" > "$APP_STORE_CONNECT_KEY_PATH"
-          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" --jq .object.sha)
-          gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message > "$RUNNER_TEMP/notes.md"
+          printf '%s\n' "${NOTES:?}" > "$RUNNER_TEMP/notes.md"
           scripts/app-store-connect testflight "$VERSION" "$BUILD_NUMBER" "$RUNNER_TEMP/notes.md"
 
   screenshots:
@@ -233,9 +203,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
 
       - run: scripts/select-xcode
 
@@ -251,57 +219,47 @@ jobs:
           retention-days: 30
 
   app-store:
-    needs: [testflight, screenshots]
+    needs: [admit, testflight, screenshots]
     runs-on: ubuntu-24.04
     environment: testflight
     concurrency: app-store
     timeout-minutes: 45
-    env:
-      VERSION: ${{ github.ref_name }}
-      BUILD_NUMBER: ${{ needs.testflight.outputs.build }}
+    env: *store
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: app-store-screenshots
           path: .local/screenshots
 
+      - *store-key
+
       - name: Prepare the App Store version
         env:
-          GH_TOKEN: ${{ github.token }}
-          APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
-          APP_STORE_CONNECT_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
-          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
+          BUILD_NUMBER: ${{ needs.testflight.outputs.build }}
+          NOTES: ${{ needs.admit.outputs.notes }}
         run: |
-          umask 077
-          printf '%s' "$APP_STORE_CONNECT_KEY" > "$APP_STORE_CONNECT_KEY_PATH"
-          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" --jq .object.sha)
-          gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message > "$RUNNER_TEMP/notes.md"
+          printf '%s\n' "${NOTES:?}" > "$RUNNER_TEMP/notes.md"
           scripts/app-store-connect app-store "$VERSION" "$BUILD_NUMBER" Apple/AppStore/metadata .local/screenshots "$RUNNER_TEMP/notes.md"
 
   github-release:
     needs: [admit, testflight]
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
       VERSION: ${{ github.ref_name }}
     steps:
+      - *checkout-history
+
       - name: Publish the tag message as the release notes
-        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ needs.admit.outputs.notes }}
         run: |
-          tag=$(gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --jq .object.sha)
-          gh api "repos/$GH_REPO/git/tags/$tag" --jq .message > "$RUNNER_TEMP/notes.md"
-          [[ -s $RUNNER_TEMP/notes.md ]] || { echo "::error::The $VERSION tag has no message to publish."; exit 1; }
-          newest=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags" --jq '.[].ref | ltrimstr("refs/tags/")' \
-            | grep -E '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -1)
+          newest=$(scripts/release-tag newest)
           latest=()
           [[ $VERSION == "$newest" ]] || latest=(--latest=false)
-          gh release create "$VERSION" --verify-tag --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md" "${latest[@]}"
+          gh release create "$VERSION" --verify-tag --title "$VERSION" --notes "${NOTES:?}" "${latest[@]}"
