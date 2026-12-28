@@ -30,12 +30,34 @@
 - **Hosted release runners.** Signing and uploads run on GitHub's macOS
   runners. A private repository compiles CI on its own Mac runner to save
   billed minutes, and fails rather than fall back to them.
-- **One Xcode pin.** `.xcode-version` names the Xcode for CI and the release;
-  `select-xcode` fails on a runner without it, so CI never passes on a
-  different compiler from the release's.
-- **Locked packages on clean runners.** Resolve the committed package versions
-  before archiving; `-skipPackageUpdates` needs packages already fetched even
-  with `-onlyUsePackageVersionsFromResolvedFile`.
+- **One Xcode pin.** `.xcode-version` names the Xcode for local recipes, CI and
+  the release. `select-xcode` fails where it is missing, so nothing passes on a
+  different compiler from the release's, and the justfile exports the
+  `DEVELOPER_DIR` it finds unless the caller sets one.
+- **One build command.** `scripts/xcodebuild` holds the project, the scheme and
+  the package-lock flags for `just build`, the capture, CI and the release, and
+  resolves the committed package versions whenever `Package.resolved` differs
+  from the one the build directory last fetched. `-skipPackageUpdates` needs
+  packages already fetched even with `-onlyUsePackageVersionsFromResolvedFile`,
+  and only the capture and the release fetched them while each caller spelled
+  out its own flags.
+- **CI compiles Release.** The `app` job compiles the configuration the release
+  archives, so code that only builds in Debug fails before a tag. The `capture`
+  job compiles Debug.
+- **One owner for release tags.** `scripts/release-tag` decides which tag may
+  release and reads its notes, which `admit` hands to every later job. Inline
+  shell repeated the version pattern, the newest-tag rule and the notes lookup
+  across jobs and had no tests.
+- **Linted workflows and scripts.** `scripts/check` runs pinned actionlint,
+  ShellCheck and Ruff through `uvx`, the same locally and in CI, because the
+  release's shell otherwise first runs on a tag. Ruff checks for defects only.
+- **Dependency updates.** Dependabot updates GitHub Actions. `Core` has no
+  external packages, so it needs no Swift entry. Add one only for a declarative
+  `Package.swift` that declares remote dependencies and whose tools version
+  Dependabot supports; an Xcode project's `Package.resolved` alone is not a
+  supported manifest, so update those packages in Xcode and commit the project
+  and lockfile. The Swift image in `ci.yml` and the linters in `scripts/check`
+  are updated by hand.
 - **Admission before credentials.** `testflight` holds the App Store Connect
   key and runs the tag's build scripts, so it starts only after `admit` has
   checked the tag; within one job, a later step is no boundary against code an
@@ -85,7 +107,7 @@
   navigation overhead. This handshake keeps one catalog and one launch while
   preserving fidelity. Animated and clock-driven fixtures must be frozen;
   otherwise frame stability cannot prove readiness. A screen whose asynchronous
-  data or sheet has not appeared yet must signal its own readiness first.
+  data or sheet has not appeared yet must hold back its frame until then.
 - **One warm simulator per Mac and device type.** `ui-previews` keeps one
   booted simulator for every app on the Mac that previews on the same device,
   identified by the UDID recorded in `~/Library/Caches/ui-previews/` rather
@@ -122,9 +144,7 @@
 - **Freshness from the incremental build.** Every round runs `xcodebuild`
   instead of skipping it on a hash of chosen source files. Such a stamp misses
   inputs it does not list, such as the package lock, assets and the Xcode
-  version, and returns stale screens. Resolve locked packages again when
-  `Package.resolved` changes; a clean build also resolves them before building.
-
+  version, and returns stale screens.
 - **Store text from files.** Optional `Apple/AppStore/metadata/<locale>/*.txt`
   (description, keywords, promotional text, support URL, name, subtitle and
   privacy URL) is applied to the prepared version, sending only fields that
@@ -135,11 +155,8 @@
   which rejects a version already released or below a released or uploaded
   one, before it reserves a build number, so a wrong tag fails before any
   upload.
-- **One Xcode locally too.** The justfile exports the `DEVELOPER_DIR` that
-  `select-xcode` finds for `.xcode-version` unless the caller sets one, so local
-  recipes compile with the release's Xcode rather than whichever is selected.
-  An app that keeps TestFlight distribution manual calls `what-to-test` instead
-  of `testflight`.
+- **Manual TestFlight distribution.** An app that keeps it calls
+  `app-store-connect what-to-test` instead of `testflight`, as AgenTTY does.
 
 Record each later decision here with the alternatives it beat.
 
