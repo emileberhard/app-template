@@ -19,7 +19,7 @@ class CaptureFailed(Exception):
 
 
 class FailureTests(unittest.TestCase):
-    def test_a_failing_cleanup_never_replaces_the_capture_failure(self):
+    def test_a_failing_cleanup_is_reported_without_replacing_the_capture_failure(self):
         broken = False
 
         def simctl(command, **options):
@@ -35,11 +35,14 @@ class FailureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as shared, patch.object(capture, "SHARED_SIMULATORS", Path(shared)), \
              patch.object(capture, "warm_simulator", warm_simulator), patch("sys.stderr", new_callable=io.StringIO) as reported, \
              patch.object(capture.subprocess, "run", simctl):
-            for scope in (capture.preview_state("simulator", "dark"), capture.kept_simulator("phone"), capture.fresh_simulator("phone", "runtime")):
-                broken = False
-                with self.subTest(scope=scope.func.__name__), self.assertRaises(CaptureFailed), scope:
-                    broken = True
-                    raise CaptureFailed
+            for scope, arguments in ((capture.preview_state, ("simulator", "dark")), (capture.kept_simulator, ("phone",)),
+                                     (capture.fresh_simulator, ("phone", "runtime"))):
+                for captured, reported_failure in ((False, CaptureFailed), (True, subprocess.CalledProcessError)):
+                    broken = False
+                    with self.subTest(scope=scope.__name__, captured=captured), self.assertRaises(reported_failure), scope(*arguments):
+                        broken = True
+                        if not captured:
+                            raise CaptureFailed
         self.assertEqual(4, reported.getvalue().count("Shutdown"))
 
     def test_every_workflow_stops_when_a_command_inside_a_pipeline_fails(self):

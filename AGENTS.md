@@ -84,7 +84,9 @@ compiles on its own Mac runner, named by the `MAC_CI_RUNNER` variable as a JSON
 label array, and fails without it, because hosted macOS minutes are billed; a
 public one compiles hosted. The release signs and uploads on hosted runners; a
 server on a machine of your own deploys from a job on that machine's runner. Builds use
-only the package versions in the committed `Package.resolved`.
+only the package versions in the committed `Package.resolved`. CI runs
+actionlint with shellcheck's `check-extra-masked-returns`: give a command whose
+failure matters its own line, never a place inside another command's argument.
 
 Pushing an annotated `MAJOR.MINOR.PATCH` tag on `main`, higher than every other
 version tag, releases the app. The tag message lists the user-visible changes,
@@ -92,12 +94,11 @@ one short sentence per line; it becomes What to Test, What's New and the GitHub
 release notes.
 
 1. `admit` checks the tag and waits for CI on the same commit to pass;
-   `numbers` then reserves an integer above the largest first component of all
-   builds and pending uploads (one to three numeric components).
-2. `testflight` uploads a new build at or above that reservation, beside any
-   older build of the same version. After an earlier attempt began uploading,
-   it waits up to 15 minutes for that attempt's build, at or above the
-   reservation and with its full build number, and fails if none appears. It archives unsigned with
+   `check-version` then refuses a version Apple already has.
+2. `testflight` uploads a new build, numbered above the first component of every
+   build and pending upload, beside any older build of the same version. After
+   an earlier attempt began uploading, it waits up to 15 minutes for the build
+   Apple received since that attempt started, and fails if none appears. It archives unsigned with
    the tag as `MARKETING_VERSION` and that `CURRENT_PROJECT_VERSION`, ad-hoc signs each
    embedded framework deepest first, then each app bundle with its entitlements,
    exports once through Xcode cloud signing without renumbering (retrying

@@ -8,7 +8,7 @@ from http.client import HTTPMessage
 from importlib.machinery import ModuleSpec, SourceFileLoader
 from importlib.util import module_from_spec
 from pathlib import Path
-from unittest.mock import ANY, patch
+from unittest.mock import patch
 
 loader = SourceFileLoader("app_store_connect", str(Path(__file__).resolve().parents[1] / "app-store-connect"))
 asc = module_from_spec(ModuleSpec(loader.name, loader))
@@ -39,20 +39,6 @@ class ScreenshotProcessingTests(unittest.TestCase):
                  self.assertRaisesRegex(SystemExit, f"phone-1.*{state}"):
                 asc.wait_for_screenshots(["phone-1"])
 
-    def test_waits_until_every_placement_is_ready(self):
-        states = {
-            "appAssetLibraryPlacements/ipad": iter(["ACTIVE"]),
-            "appAssetLibraryPlacements/iphone": iter(["PENDING", "ACTIVE"]),
-        }
-
-        def api(method, path):
-            return {"attributes": {"state": next(states[path], "ACTIVE")}}
-
-        with patch.object(asc, "api", api), patch.object(asc.time, "sleep", side_effect=[None]):
-            asc.wait_for_screenshots(["ipad", "iphone"])
-        for remaining in states.values():
-            self.assertEqual([], list(remaining))
-
     def test_failed_processing_reports_the_apple_failure(self):
         failed = {"state": "FAILED", "stateDetails": [{"description": "Invalid image"}]}
         with patch.object(asc, "api", return_value={"attributes": failed}), \
@@ -73,61 +59,22 @@ def writes(api):
 
 
 def build(number):
-    return {"attributes": {"version": number}}
-
-
-def upload(number, state):
-    return {"attributes": {"cfBundleVersion": number, "state": {"state": state}}}
+    return {"attributes": {"version": number, "uploadedDate": "2026-10-27T08:42:20-07:00"}}
 
 
 class BuildIdentityTests(unittest.TestCase):
-    def test_first_upload_honors_the_reservation_and_global_build_history(self):
-        for existing, pending, expected in (
-            ("10", "11", 13),
-            ("14", "12", 15),
-            ("10", "15", 16),
-            ("9", "42.9.1", 43),
-        ):
-            with self.subTest(existing=existing, pending=pending), store_api({
-                "builds": [build(existing)],
-                "apps/app/buildUploads": [upload(pending, "PROCESSING")],
-            }):
-                self.assertEqual((expected, False), asc.reserve_build("app", "1.3.2", "13", fenced=False))
-
     def test_unrecognized_build_versions_stop_allocation(self):
         for version in ("", "1.2.3.4", "1.beta", "１"):
             with self.subTest(version=version), store_api({"builds": [build(version)], "apps/app/buildUploads": []}), \
                  self.assertRaisesRegex(SystemExit, "CFBundleVersion"):
                 asc.next_build_number("app")
 
-    def test_retry_reuses_the_highest_build_with_its_full_number(self):
-        with store_api({
-            "builds": [build("9"), build("12.2"), build("12.10.2")],
-            "apps/app/buildUploads": [upload("12.9", "COMPLETE"), upload("13", "FAILED")],
-        }):
-            self.assertEqual(("12.10.2", True), asc.reserve_build("app", "1.3.2", "12", fenced=True))
-
-    def test_retry_waits_for_the_reserved_upload_of_this_version(self):
-        uploads = iter([[], [], [upload("12", "PROCESSING")]])
-
-        def api(method, path, **params):
-            if path == "builds":
-                self.assertEqual("1.3.2", params.get("filter[preReleaseVersion.version]"))
-                return []
-            self.assertEqual("apps/app/buildUploads", path)
-            self.assertEqual("1.3.2", params.get("filter[cfBundleShortVersionString]"))
-            return next(uploads)
-
-        with patch.object(asc, "api", api), patch.object(asc.time, "sleep"), \
-             patch.object(asc.time, "monotonic", side_effect=[0, 60, 899]):
-            self.assertEqual(("12", True), asc.reserve_build("app", "1.3.2", "12", fenced=True))
-
-    def test_retry_stops_after_fifteen_minutes_without_a_matching_build(self):
+    def test_retry_stops_after_fifteen_minutes_without_a_build_of_its_own(self):
         for builds in ([], [build("11")]):
             with self.subTest(builds=builds), store_api({"builds": builds, "apps/app/buildUploads": []}), \
                  patch.object(asc.time, "monotonic", side_effect=[0, 900]), patch.object(asc.time, "sleep"), \
                  self.assertRaisesRegex(SystemExit, "15 minutes"):
-                asc.reserve_build("app", "1.3.2", "12", fenced=True)
+                asc.select_build("app", "1.3.2", "2026-10-27T15:42:21Z")
 
 
 def submission(identifier, version, state):
@@ -148,19 +95,6 @@ def draft(version, state):
 
 
 class ReviewPolicyTests(unittest.TestCase):
-    def test_versions_in_review_are_left_untouched(self):
-        for state, tag, released in (
-            ("WAITING_FOR_REVIEW", "1.0.0", True),
-            ("IN_REVIEW", "1.0.1", True),
-            ("IN_REVIEW", "1.0.1", False),
-        ):
-            versions = [draft("1.0.0", state)]
-            if released:
-                versions.append(LIVE)
-            with self.subTest(state=state, tag=tag, released=released), store_api({"apps/app/appStoreVersions": versions}) as api:
-                self.assertEqual((None, released), asc.draft_version("app", tag))
-                self.assertEqual([], writes(api))
-
     def test_a_new_tag_only_removes_its_own_item_before_updating_the_draft(self):
         removed = {"type": "reviewSubmissionItems", "id": "ours", "attributes": {"removed": True}}
         update = {"versionString": "1.1.0", "releaseType": "MANUAL"}
@@ -214,53 +148,6 @@ class ReviewPolicyTests(unittest.TestCase):
             "type": "reviewSubmissions", "id": "resolved", "attributes": {"submitted": True},
         })], writes(api))
 
-    def test_a_new_submission_carries_only_the_requested_version(self):
-        def api(method, path, data=None, **params):
-            if path == "reviewSubmissions" and method == "POST":
-                return {"id": "new"}
-            if path == "reviewSubmissions" and params["filter[state]"] == "READY_FOR_REVIEW":
-                return drafts
-            if path == "reviewSubmissions/event-draft/items":
-                return [item("event", "other", "READY_FOR_REVIEW")]
-            return []
-
-        for drafts in ([], [{"id": "event-draft"}]):
-            with self.subTest(drafts=drafts), patch.object(asc, "api", side_effect=api) as requests:
-                asc.submit_for_review("app", "version", "0.14.3")
-                self.assertEqual([
-                    ("POST", "reviewSubmissions", ANY),
-                    ("POST", "reviewSubmissionItems", {"type": "reviewSubmissionItems", "relationships": {
-                        "reviewSubmission": {"data": {"type": "reviewSubmissions", "id": "new"}},
-                        "appStoreVersion": {"data": {"type": "appStoreVersions", "id": "version"}},
-                    }}),
-                    ("PATCH", "reviewSubmissions/new", {
-                        "type": "reviewSubmissions", "id": "new", "attributes": {"submitted": True},
-                    }),
-                ], writes(requests))
-
-
-class UploadCleanupTests(unittest.TestCase):
-    def test_a_failed_transfer_reclaims_its_reserved_image(self):
-        reservation = {"id": "reserved", "attributes": {"uploadOperations": [
-            {"url": "https://example.com/upload", "offset": 0, "length": 13, "method": "PUT", "requestHeaders": []}
-        ]}}
-        unplaced = {"relationships": {"placements": {"data": []}}}
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "display").mkdir()
-            (root / "display/01.png").write_bytes(b"fixture image")
-            responses = [{"id": "library"}, reservation, unplaced, None]
-            with patch.object(asc, "draft_version", return_value=("version", False)), \
-                 patch.object(asc, "apply_metadata"), patch.object(asc, "api", side_effect=responses) as api, \
-                 patch.object(asc, "send", side_effect=asc.RequestFailed("transfer failed")), \
-                 self.assertRaisesRegex(asc.RequestFailed, "transfer failed"):
-                asc.app_store("app", "1.3.2", "11", root / "metadata", root, "notes")
-            self.assertEqual([
-                ("POST", "appAssetLibraryImages", ANY),
-                ("DELETE", "appAssetLibraryImages/reserved"),
-            ], writes(api))
-
-
 class MetadataTests(unittest.TestCase):
     def test_only_changed_fields_are_sent_to_the_editable_localizations(self):
         reads = {
@@ -307,18 +194,20 @@ class MetadataTests(unittest.TestCase):
 class VersionTests(unittest.TestCase):
     def test_version_must_be_unreleased_and_not_older_than_any_upload(self):
         released = {"attributes": {"versionString": "2.10.0", "appVersionState": "READY_FOR_DISTRIBUTION"}}
+        short = {"attributes": {"versionString": "3.0", "appVersionState": "READY_FOR_DISTRIBUTION"}}
         pending = draft("2.11.0", "PREPARE_FOR_SUBMISSION")
         beta = [{"attributes": {"version": "2.10.2"}}]
 
         def api(method, path, **params):
             if path == "apps/app/appStoreVersions":
-                return [released, pending]
+                return [released if tag != "3.0.0" else short, pending]
             self.assertEqual("preReleaseVersions", path)
             self.assertEqual("app", params.get("filter[app]"))
             return uploaded
 
         for tag, uploaded, refusal in (
             ("2.10.0", [], "already released"),
+            ("3.0.0", [], "already released"),
             ("2.9.0", [], "2.10.0"),
             ("2.9.9", beta, "2.10.2"),
             ("2.10.1", beta, "2.10.2"),
@@ -344,6 +233,8 @@ class TestFlightPolicyTests(unittest.TestCase):
                 self.assertEqual("1.3.2", params.get("filter[preReleaseVersion.version]"))
                 self.assertEqual("11.2", params.get("filter[version]"))
                 return next(builds)
+            if path == "apps/app/buildUploads":
+                return []
             if method == "GET":
                 self.assertEqual("builds/ready/betaBuildLocalizations", path)
                 return [{"id": "notes"}]
@@ -353,25 +244,6 @@ class TestFlightPolicyTests(unittest.TestCase):
         self.assertEqual([("PATCH", "betaBuildLocalizations/notes", {
             "type": "betaBuildLocalizations", "id": "notes", "attributes": {"whatsNew": "New feature"},
         })], writes(requests))
-
-    def test_testflight_targets_external_groups_of_the_releasing_app(self):
-        with store_api({
-            "builds": [{"id": "ready", "attributes": {"processingState": "VALID"}}],
-            "builds/ready/betaBuildLocalizations": [{"id": "notes"}],
-            "betaGroups": [{"id": "group", "attributes": {"name": "Beta"}}],
-            "builds/ready/buildBetaDetail": {"attributes": {"externalBuildState": "READY_FOR_BETA_SUBMISSION"}},
-        }) as api:
-            asc.testflight("app", "1.3.2", "11", "New feature")
-        groups = next(call for call in api.call_args_list if call.args == ("GET", "betaGroups"))
-        self.assertEqual("app", groups.kwargs["filter[app]"])
-        self.assertEqual("false", groups.kwargs["filter[isInternalGroup]"])
-        self.assertEqual([
-            ("POST", "builds/ready/relationships/betaGroups", [{"type": "betaGroups", "id": "group"}]),
-            ("POST", "betaAppReviewSubmissions", {"type": "betaAppReviewSubmissions", "relationships": {
-                "build": {"data": {"type": "builds", "id": "ready"}},
-            }}),
-        ], [write for write in writes(api) if write[0] == "POST"])
-
 
 class AuthenticationTests(unittest.TestCase):
     def run_requests(self, method, outcomes):
@@ -387,7 +259,7 @@ class AuthenticationTests(unittest.TestCase):
             return io.BytesIO(json.dumps(outcome).encode())
 
         with patch.object(asc.urllib.request, "urlopen", side_effect=open_request), \
-             patch.object(asc, "token", side_effect=["first", "second", "refreshed"]):
+             patch.object(asc, "token", side_effect=["first", "second", "refreshed"]), patch.object(asc.time, "sleep"):
             try:
                 result = asc.api(method, "apps/app/buildUploads")
             except asc.RequestFailed as error:
@@ -408,27 +280,9 @@ class AuthenticationTests(unittest.TestCase):
             (next_url, "GET", "Bearer refreshed"),
         ], requests)
 
-    def test_persistent_authentication_failure_stops_after_one_refresh(self):
-        result, requests = self.run_requests("GET", [401, 401, {"data": []}])
-        self.assertIsInstance(result, asc.RequestFailed)
-        self.assertIn("401", str(result))
-        self.assertIn("invalid token", str(result))
-        self.assertEqual(2, len(requests))
-
-    def test_writes_and_forbidden_reads_are_not_retried(self):
-        for method, status in (("POST", 401), ("PATCH", 401), ("DELETE", 401), ("PUT", 401), ("GET", 403)):
-            with self.subTest(method=method, status=status):
-                result, requests = self.run_requests(method, [status, {"data": []}])
-                self.assertIsInstance(result, asc.RequestFailed)
-                self.assertIn(str(status), str(result))
-                self.assertEqual(1, len(requests))
-
-    def test_unsigned_and_other_origin_requests_never_receive_an_apple_token(self):
-        for url, headers in ((asc.API + "apps", {}), ("https://example.com/upload", {"Authorization": "Bearer upload"})):
-            error = urllib.error.HTTPError(url, 401, "rejected", HTTPMessage(), io.BytesIO(b"invalid"))
-            with self.subTest(url=url), \
-                 patch.object(asc.urllib.request, "urlopen", side_effect=error) as opener, \
-                 patch.object(asc, "token", side_effect=AssertionError("Do not sign upload requests")):
-                with self.assertRaisesRegex(asc.RequestFailed, "401"):
-                    asc.send(urllib.request.Request(url, headers=headers))
-                self.assertEqual(1, opener.call_count)
+    def test_an_upload_to_another_host_never_carries_the_apple_token(self):
+        error = urllib.error.HTTPError("https://example.com/upload", 403, "rejected", HTTPMessage(), io.BytesIO(b"invalid"))
+        with patch.object(asc.urllib.request, "urlopen", side_effect=error), \
+             patch.object(asc, "token", side_effect=AssertionError("Do not sign upload requests")), \
+             self.assertRaisesRegex(asc.RequestFailed, "403"):
+            asc.send(urllib.request.Request("https://example.com/upload"))

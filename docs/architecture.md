@@ -43,31 +43,36 @@
   take seconds. An unprivileged archive job handing its archive to the
   privileged one would overlap the CI wait at the cost of an artifact transfer;
   measure that before adding it.
-- **One exact upload.** The `numbers` job reserves one above the largest
-  first component across all uploaded builds and pending uploads, accepting
-  Apple's one to three numeric components; a failed-jobs rerun keeps that
-  reservation. The serialized TestFlight job injects a number at or above it
-  into the archive,
-  and disables Xcode's export renumbering. Both App Store Connect jobs consume
+- **One exact upload.** The serialized TestFlight job numbers its build one
+  above the largest first component across all uploaded builds and pending
+  uploads, accepting Apple's one to three numeric components, and disables
+  Xcode's export renumbering. Both App Store Connect jobs consume
   the job output and filter that exact build. A first attempt always uploads,
   because App Store Connect can hold older builds of the same version (it
-  treats 1.0 and 1.0.0 as one version). GitHub's step history fences any
-  earlier attempt that started the upload: reuse its build, at or above the
-  reservation with its full build number, and skip archiving, signing and
-  uploading, or wait up to 15 minutes for Apple's list to show it, then fail
+  treats 1.0 and 1.0.0 as one version). The upload's only state is when the first
+  attempt that reached it started, read from GitHub's step history: reuse the
+  build Apple received since then, with its full build number, and skip
+  archiving, signing and uploading, or wait up to 15 minutes for Apple's list to show it, then fail
   rather than upload again.
   The upload has its own named step so a failed entitlement check creates no
-  uncertainty. A stored fence artifact would expire and duplicate Apple's
+  uncertainty. A reserved number in a job output is
+  recomputed when all jobs rerun and then excludes the run's own build. A
+  stored fence artifact would expire and duplicate Apple's
   build inventory; selecting a fresh number on every retry could send testers
   a duplicate after a lost upload acknowledgement.
 - **Upload the checked export.** One cloud-signed export is checked and
   uploaded with `altool`. Exporting again with `destination` `upload` signed
   a second time, about 2.5 minutes on hosted runners in RemoteCoder's iOS
   release, and shipped bytes nobody checked.
-- **Owned screenshot reservations.** Every reserved image ID is queued before
-  transfer. Uploads and placement share one cleanup scope; workers finish
-  before cleanup deletes any unplaced reservations. This also covers failures
-  during transfer, which previously escaped cleanup.
+- **Owned screenshots.** Every image the release reserves or replaces joins one
+  list before it is transferred or displaced. Uploads and placement share one
+  cleanup scope; workers finish before cleanup deletes the unplaced images on
+  that list, after success and failure alike.
+- **Repeat only what is safe.** A refused request did nothing and repeats. An
+  unanswered one repeats unless it creates a record, since that could create it
+  twice; a rerun resumes from Apple's state instead. `test_release_survives_apple.py`
+  runs the release script against a fake store that drops, refuses and delays
+  answers, and checks that every rerun ends as one clean release.
 - **Confirm screenshot readiness.** Apple returns both the live `ACTIVE`
   placement state and the documented parent review states. Only those finish
   preparation; `FAILED` reports Apple's details, and every other state waits
@@ -131,10 +136,9 @@
   differ; an app info that is no longer editable keeps its name, subtitle and
   privacy URL. Editing text in App Store Connect by hand would drift from the
   repository and be overwritten by nothing. AgenTTY carried this first.
-- **Refuse a stale version before reserving.** `numbers` runs `check-version`,
-  which rejects a version already released or below a released or uploaded
-  one, before it reserves a build number, so a wrong tag fails before any
-  upload.
+- **Refuse a stale version first.** `check-version` rejects a version already
+  released or below a released or uploaded one, so a wrong tag fails before
+  any Mac starts. 1.0 and 1.0.0 are one version, as they are to Apple.
 - **One Xcode locally too.** The justfile exports the `DEVELOPER_DIR` that
   `select-xcode` finds for `.xcode-version` unless the caller sets one, so local
   recipes compile with the release's Xcode rather than whichever is selected.
