@@ -72,62 +72,14 @@ def writes(api):
     return [call.args for call in api.call_args_list if call.args[0] != "GET"]
 
 
-def build(number):
-    return {"attributes": {"version": number}}
-
-
-def upload(number, state):
-    return {"attributes": {"cfBundleVersion": number, "state": {"state": state}}}
-
-
-class BuildIdentityTests(unittest.TestCase):
-    def test_first_upload_honors_the_reservation_and_global_build_history(self):
-        for existing, pending, expected in (
-            ("10", "11", 13),
-            ("14", "12", 15),
-            ("10", "15", 16),
-            ("9", "42.9.1", 43),
-        ):
-            with self.subTest(existing=existing, pending=pending), store_api({
-                "builds": [build(existing)],
-                "apps/app/buildUploads": [upload(pending, "PROCESSING")],
-            }):
-                self.assertEqual((expected, False), asc.reserve_build("app", "1.3.2", "13", fenced=False))
-
-    def test_unrecognized_build_versions_stop_allocation(self):
-        for version in ("", "1.2.3.4", "1.beta", "１"):
-            with self.subTest(version=version), store_api({"builds": [build(version)], "apps/app/buildUploads": []}), \
-                 self.assertRaisesRegex(SystemExit, "CFBundleVersion"):
-                asc.next_build_number("app")
-
-    def test_retry_reuses_the_highest_build_with_its_full_number(self):
-        with store_api({
-            "builds": [build("9"), build("12.2"), build("12.10.2")],
-            "apps/app/buildUploads": [upload("12.9", "COMPLETE"), upload("13", "FAILED")],
-        }):
-            self.assertEqual(("12.10.2", True), asc.reserve_build("app", "1.3.2", "12", fenced=True))
-
-    def test_retry_waits_for_the_reserved_upload_of_this_version(self):
-        uploads = iter([[], [], [upload("12", "PROCESSING")]])
-
-        def api(method, path, **params):
-            if path == "builds":
-                self.assertEqual("1.3.2", params.get("filter[preReleaseVersion.version]"))
-                return []
-            self.assertEqual("apps/app/buildUploads", path)
-            self.assertEqual("1.3.2", params.get("filter[cfBundleShortVersionString]"))
-            return next(uploads)
-
-        with patch.object(asc, "api", api), patch.object(asc.time, "sleep"), \
-             patch.object(asc.time, "monotonic", side_effect=[0, 60, 899]):
-            self.assertEqual(("12", True), asc.reserve_build("app", "1.3.2", "12", fenced=True))
-
-    def test_retry_stops_after_fifteen_minutes_without_a_matching_build(self):
-        for builds in ([], [build("11")]):
-            with self.subTest(builds=builds), store_api({"builds": builds, "apps/app/buildUploads": []}), \
-                 patch.object(asc.time, "monotonic", side_effect=[0, 900]), patch.object(asc.time, "sleep"), \
-                 self.assertRaisesRegex(SystemExit, "15 minutes"):
-                asc.reserve_build("app", "1.3.2", "12", fenced=True)
+class RetryTests(unittest.TestCase):
+    def test_only_an_accepted_upload_of_this_exact_build_counts_as_uploaded(self):
+        for number, state, expected in (("57", "PROCESSING", True), ("57", "COMPLETE", True), ("57", "FAILED", False),
+                                        ("57", "AWAITING_UPLOAD", False), ("5", "COMPLETE", False)):
+            upload = {"attributes": {"cfBundleVersion": number, "state": {"state": state}}}
+            with self.subTest(number=number, state=state), store_api({"apps/app/buildUploads": [upload]}) as api:
+                self.assertEqual(expected, asc.uploaded("app", "1.3.2", "57"))
+                self.assertEqual("1.3.2", api.call_args.kwargs["filter[cfBundleShortVersionString]"])
 
 
 def submission(identifier, version, state):
@@ -304,38 +256,8 @@ class MetadataTests(unittest.TestCase):
         })], writes(api))
 
 
-class VersionTests(unittest.TestCase):
-    def test_version_must_be_unreleased_and_not_older_than_any_upload(self):
-        released = {"attributes": {"versionString": "2.10.0", "appVersionState": "READY_FOR_DISTRIBUTION"}}
-        pending = draft("2.11.0", "PREPARE_FOR_SUBMISSION")
-        beta = [{"attributes": {"version": "2.10.2"}}]
-
-        def api(method, path, **params):
-            if path == "apps/app/appStoreVersions":
-                return [released, pending]
-            self.assertEqual("preReleaseVersions", path)
-            self.assertEqual("app", params.get("filter[app]"))
-            return uploaded
-
-        for tag, uploaded, refusal in (
-            ("2.10.0", [], "already released"),
-            ("2.9.0", [], "2.10.0"),
-            ("2.9.9", beta, "2.10.2"),
-            ("2.10.1", beta, "2.10.2"),
-            ("2.10.2", beta, None),
-            ("2.10.3", beta, None),
-        ):
-            with self.subTest(tag=tag), patch.object(asc, "api", api):
-                if refusal:
-                    with self.assertRaises(SystemExit) as error:
-                        asc.check_version("app", tag)
-                    self.assertIn(refusal, str(error.exception))
-                else:
-                    asc.check_version("app", tag)
-
-
 class TestFlightPolicyTests(unittest.TestCase):
-    def test_what_to_test_waits_for_the_exact_build_and_only_updates_notes(self):
+    def test_internal_testers_get_the_exact_build_once_processed_with_its_notes(self):
         builds = iter([[], [{"id": "ready", "attributes": {"processingState": "VALID"}}]])
 
         def api(method, path, data=None, **params):
@@ -344,12 +266,14 @@ class TestFlightPolicyTests(unittest.TestCase):
                 self.assertEqual("1.3.2", params.get("filter[preReleaseVersion.version]"))
                 self.assertEqual("11.2", params.get("filter[version]"))
                 return next(builds)
+            if path == "betaGroups":
+                return []
             if method == "GET":
                 self.assertEqual("builds/ready/betaBuildLocalizations", path)
                 return [{"id": "notes"}]
 
         with patch.object(asc, "api", side_effect=api) as requests, patch.object(asc.time, "sleep"):
-            asc.what_to_test("app", "1.3.2", "11.2", "New feature")
+            asc.testflight("app", "1.3.2", "11.2", "New feature")
         self.assertEqual([("PATCH", "betaBuildLocalizations/notes", {
             "type": "betaBuildLocalizations", "id": "notes", "attributes": {"whatsNew": "New feature"},
         })], writes(requests))

@@ -14,6 +14,8 @@ jobs:
     permissions:
       actions: read
       contents: read
+    outputs:
+      build: ${{ steps.number.outputs.build }}
     env:
       VERSION: ${{ github.ref_name }}
     steps:
@@ -29,6 +31,12 @@ jobs:
           [[ $(git cat-file -t "refs/tags/$VERSION") == tag ]] || { echo "::error::Release tags must be annotated."; exit 1; }
           newest=$(git tag --list | grep -E '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -1)
           [[ $newest == "$VERSION" ]] || { echo "::error::$newest is newer than $VERSION."; exit 1; }
+
+      - name: Number the build by the commits behind it
+        id: number
+        run: |
+          build=$(git rev-list --count HEAD)
+          echo "build=$build" >> "$GITHUB_OUTPUT"
 
       - name: Wait for CI to pass on this commit
         timeout-minutes: 35
@@ -48,50 +56,15 @@ jobs:
             sleep 10
           done
 
-  numbers:
-    needs: admit
-    runs-on: ubuntu-24.04
-    environment: testflight
-    timeout-minutes: 10
-    outputs:
-      build: ${{ steps.reserve.outputs.build }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Reserve the next global build number
-        id: reserve
-        env:
-          VERSION: ${{ github.ref_name }}
-          APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
-          APP_STORE_CONNECT_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
-          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
-        run: |
-          umask 077
-          printf '%s' "$APP_STORE_CONNECT_KEY" > "$APP_STORE_CONNECT_KEY_PATH"
-          scripts/app-store-connect check-version "$VERSION"
-          echo "build=$(scripts/app-store-connect next-build-number)" >> "$GITHUB_OUTPUT"
-
-      - name: Remove credentials
-        if: always()
-        run: rm -f "$RUNNER_TEMP/AuthKey.p8"
-
   testflight:
-    needs: [admit, numbers]
+    needs: admit
     runs-on: xcode-27
     environment: testflight
     concurrency: testflight
-    outputs:
-      build: ${{ steps.build.outputs.number }}
     timeout-minutes: 60
-    permissions:
-      actions: read
-      contents: read
     env:
       VERSION: ${{ github.ref_name }}
+      BUILD_NUMBER: ${{ needs.admit.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -113,43 +86,26 @@ jobs:
           umask 077
           printf '%s' "$APP_STORE_CONNECT_KEY" > "$RUNNER_TEMP/AuthKey.p8"
 
-      - name: Check whether an earlier attempt started uploading
-        id: fence
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          fenced=false
-          for ((attempt = 1; attempt < GITHUB_RUN_ATTEMPT; attempt++)); do
-            started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$attempt/jobs" \
-              --jq '[.jobs[] | select(.name == "testflight") | .steps[] | select(.name == "Upload to TestFlight" and .conclusion != "skipped" and .started_at != null)] | length')
-            (( started == 0 )) || fenced=true
-          done
-          echo "fenced=$fenced" >> "$GITHUB_OUTPUT"
-
-      - name: Select the build number, or the build an earlier attempt uploaded
-        id: build
+      - name: Check whether an earlier attempt already uploaded this build
+        id: earlier
+        if: github.run_attempt > 1
         env:
           APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
           APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
-          FENCED: ${{ steps.fence.outputs.fenced }}
-          RESERVED: ${{ needs.numbers.outputs.build }}
         run: |
-          result=$(scripts/app-store-connect build-number "$VERSION" "$RESERVED" "$([[ $FENCED == true ]] && echo fenced || echo open)")
-          read -r number state <<< "$result"
-          echo "number=$number" >> "$GITHUB_OUTPUT"
-          echo "uploaded=$([[ $state == uploaded ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          uploaded=$(scripts/app-store-connect uploaded "$VERSION" "$BUILD_NUMBER")
+          echo "uploaded=$uploaded" >> "$GITHUB_OUTPUT"
 
       - name: Fetch the locked packages
-        if: steps.build.outputs.uploaded != 'true'
+        if: steps.earlier.outputs.uploaded != 'true'
         timeout-minutes: 15
         run: xcodebuild -resolvePackageDependencies -project Apple/Starter.xcodeproj -scheme Starter -onlyUsePackageVersionsFromResolvedFile
 
       - name: Archive
-        if: steps.build.outputs.uploaded != 'true'
+        if: steps.earlier.outputs.uploaded != 'true'
         env:
-          BUILD_NUMBER: ${{ steps.build.outputs.number }}
           APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
         run: |
           xcodebuild archive -quiet -project Apple/Starter.xcodeproj -scheme Starter -configuration Release \
@@ -162,11 +118,10 @@ jobs:
       # Apps with a server wait here for the deployed server to run this version, as Lykta does.
 
       - name: Export and check the entitlements
-        if: steps.build.outputs.uploaded != 'true'
+        if: steps.earlier.outputs.uploaded != 'true'
         env:
           KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          BUILD_NUMBER: ${{ steps.build.outputs.number }}
           APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
         run: |
           set -o pipefail
@@ -192,7 +147,7 @@ jobs:
           done
 
       - name: Upload to TestFlight
-        if: steps.build.outputs.uploaded != 'true'
+        if: steps.earlier.outputs.uploaded != 'true'
         env:
           KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
@@ -201,13 +156,13 @@ jobs:
             --api-key "$KEY_ID" --api-issuer "$ISSUER_ID" --p8-file-path "$RUNNER_TEMP/AuthKey.p8"
 
   testflight-review:
-    needs: testflight
+    needs: [admit, testflight]
     runs-on: ubuntu-24.04
     environment: testflight
     timeout-minutes: 45
     env:
       VERSION: ${{ github.ref_name }}
-      BUILD_NUMBER: ${{ needs.testflight.outputs.build }}
+      BUILD_NUMBER: ${{ needs.admit.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -251,14 +206,14 @@ jobs:
           retention-days: 30
 
   app-store:
-    needs: [testflight, screenshots]
+    needs: [admit, testflight, screenshots]
     runs-on: ubuntu-24.04
     environment: testflight
     concurrency: app-store
     timeout-minutes: 45
     env:
       VERSION: ${{ github.ref_name }}
-      BUILD_NUMBER: ${{ needs.testflight.outputs.build }}
+      BUILD_NUMBER: ${{ needs.admit.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
