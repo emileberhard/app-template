@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import base64
 import concurrent.futures
+import http.client
 import json
 import os
 import queue
@@ -24,7 +25,9 @@ DEADLINE = time.monotonic() + 40 * 60
 
 
 class RequestFailed(Exception):
-    pass
+    def __init__(self, request, reason, status=None):
+        super().__init__(f"{request.get_method()} {request.full_url.split('?')[0]} failed {reason}")
+        self.status = status
 
 
 def token():
@@ -40,25 +43,24 @@ def token():
 
 
 def send(request):
-    refreshed = False
+    repeatable = request.get_method() != "POST" or "/relationships/" in request.full_url
     for attempt in range(6):
+        if request.full_url.startswith(API):
+            request.add_header("Authorization", f"Bearer {token()}")
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
                 return response.read()
         except urllib.error.HTTPError as error:
             with error:
-                if (error.code == 401 and request.get_method() == "GET" and not refreshed and attempt < 5
-                        and request.full_url.startswith(API) and request.has_header("Authorization")):
-                    request.add_header("Authorization", f"Bearer {token()}")
-                    refreshed = True
-                    continue
-                retryable = error.code == 429 or error.code >= 500 and request.get_method() != "POST"
+                if error.code == 404 and request.get_method() == "DELETE":
+                    return b""
+                retryable = error.code in {401, 429} or error.code >= 500 and repeatable
                 if not retryable or attempt == 5:
-                    raise RequestFailed(f"{request.get_method()} {request.full_url.split('?')[0]} failed with {error.code}: {error.read().decode(errors='replace')[:2000]}")
+                    raise RequestFailed(request, f"with {error.code}: {error.read().decode(errors='replace')[:2000]}", error.code)
                 delay = error.headers.get("Retry-After")
-        except (urllib.error.URLError, TimeoutError) as error:
-            if request.get_method() == "POST" or attempt == 5:
-                raise RequestFailed(f"{request.get_method()} {request.full_url.split('?')[0]} failed: {error}")
+        except (OSError, http.client.HTTPException) as error:
+            if not repeatable or attempt == 5:
+                raise RequestFailed(request, f"without an answer: {error!r}")
             delay = None
         time.sleep(float(delay) if delay and delay.isdigit() else 2 ** attempt * random.uniform(0.5, 1))
 
@@ -68,8 +70,7 @@ def api(method, path, data=None, **params):
     body = json.dumps({"data": data}).encode() if data else None
     records = []
     while True:
-        response = send(urllib.request.Request(url, body, method=method, headers={
-            "Authorization": f"Bearer {token()}", "Content-Type": "application/json"}))
+        response = send(urllib.request.Request(url, body, method=method, headers={"Content-Type": "application/json"}))
         if not response:
             return None
         document = json.loads(response)
