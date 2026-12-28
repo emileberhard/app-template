@@ -36,11 +36,23 @@ def run(*args, timeout=None):
     return subprocess.run([str(arg) for arg in args], check=True, text=True, capture_output=True, timeout=timeout).stdout.strip()
 
 
-def attempt(*args):
+def attempt(*args, timeout=5):
     try:
-        subprocess.run([str(arg) for arg in args], capture_output=True, timeout=5)
-    except subprocess.TimeoutExpired:
-        print(f"{' '.join(map(str, args))} did not finish within 5 seconds", file=sys.stderr, flush=True)
+        run(*args, timeout=timeout)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as failure:
+        print(f"{failure} {failure.stderr or ''}", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def undone_by(*commands):
+    try:
+        yield
+    except BaseException:
+        for command in commands:
+            attempt(*command, timeout=30)
+        raise
+    for command in commands:
+        run(*command)
 
 
 def cancel(signum, frame):
@@ -129,12 +141,9 @@ def preview_state(udid, appearance):
     previous = run("xcrun", "simctl", "ui", udid, "appearance")
     if previous not in ("light", "dark"):
         raise RuntimeError(f"Could not read simulator appearance: {previous}")
-    try:
+    with undone_by(["xcrun", "simctl", "status_bar", udid, "clear"], ["xcrun", "simctl", "ui", udid, "appearance", previous]):
         run("xcrun", "simctl", "ui", udid, "appearance", appearance)
         yield
-    finally:
-        attempt("xcrun", "simctl", "status_bar", udid, "clear")
-        run("xcrun", "simctl", "ui", udid, "appearance", previous)
 
 
 @contextmanager
@@ -201,25 +210,16 @@ def stop():
 @contextmanager
 def fresh_simulator(device, runtime):
     udid = run("xcrun", "simctl", "create", "Starter Screenshots", device, runtime)
-    try:
+    with undone_by(["xcrun", "simctl", "delete", udid]):
         run("xcrun", "simctl", "bootstatus", udid, "-b")
         yield udid
-    finally:
-        deletion = subprocess.run(["xcrun", "simctl", "delete", udid], capture_output=True)
-        if deletion.returncode:
-            raise RuntimeError(f"Could not delete screenshot simulator {udid}: {deletion.stderr.decode()}")
 
 
 @contextmanager
 def kept_simulator(device):
     with warm_simulator(device) as udid:
-        try:
+        with undone_by(["xcrun", "simctl", "shutdown", udid]):
             yield udid
-        except BaseException:
-            attempt("xcrun", "simctl", "shutdown", udid)
-            raise
-        else:
-            run("xcrun", "simctl", "shutdown", udid)
 
 
 def app_store(keep_simulators):
