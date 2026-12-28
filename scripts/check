@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+python=(scripts/app-store-connect scripts/release-tag scripts/sign-bundles Apple/AppStore/capture scripts/tests)
+uvx --with shellcheck-py==0.12.0.1 --from actionlint-py==1.7.12.25 actionlint
+uvx --from shellcheck-py==0.12.0.1 shellcheck scripts/check scripts/select-xcode scripts/xcodebuild
+uvx ruff@0.17.8 check --isolated --select F,PLW "${python[@]}"
+python3 -m unittest discover --start-directory scripts/tests

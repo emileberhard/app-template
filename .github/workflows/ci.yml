@@ -66,9 +66,13 @@ jobs:
         if: always()
         run: rm -rf .local
 
-  release-tools:
+  scripts:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - *checkout
-      - run: python3 -m unittest discover -s scripts/tests -v
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.6'
+          enable-cache: false
+      - run: scripts/check

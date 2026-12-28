@@ -7,6 +7,9 @@ default:
 test:
     swift test --package-path Core
 
+check-scripts:
+    scripts/check
+
 build:
     scripts/xcodebuild .local/build build -configuration Debug -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO
 
