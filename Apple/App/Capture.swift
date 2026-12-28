@@ -16,26 +16,21 @@ enum CaptureScreen: String, CaseIterable {
         guard let list else {
             return allCases
         }
-        let screens = try list.split(separator: ",", omittingEmptySubsequences: false).map { id in
+        return try list.split(separator: ",").map { id in
             guard let screen = CaptureScreen(rawValue: String(id)) else {
                 throw CaptureError("there is no screen \"\(id)\"; the screens are \(allCases.map(\.rawValue).joined(separator: ", "))")
             }
             return screen
         }
-        guard Set(screens).count == screens.count else {
-            throw CaptureError("\(list) names a screen more than once")
-        }
-        return screens
     }
 }
 
 struct CaptureView: View {
-    static let directory = ProcessInfo.processInfo.environment["STARTER_CAPTURE"].map { URL(filePath: $0) }
+    static let directory = ProcessInfo.processInfo.environment["CAPTURE_DIRECTORY"].map { URL(filePath: $0) }
 
     let directory: URL
     @State private var screen: CaptureScreen?
-    @State private var appeared = AsyncStream.makeStream(of: CaptureScreen.self)
-    @State private var cleared = AsyncStream.makeStream(of: Void.self)
+    @State private var appeared = AsyncStream.makeStream(of: CaptureScreen?.self)
 
     var body: some View {
         Group {
@@ -44,7 +39,7 @@ struct CaptureView: View {
                     .transaction { $0.disablesAnimations = true }
                     .onAppear { appeared.continuation.yield(screen) }
             } else {
-                Color.clear.onAppear { cleared.continuation.yield(()) }
+                Color.clear.onAppear { appeared.continuation.yield(nil) }
             }
         }
         .id(screen)
@@ -60,18 +55,17 @@ struct CaptureView: View {
     }
 
     private func capture() async throws {
-        let screens = try CaptureScreen.named(ProcessInfo.processInfo.environment["STARTER_CAPTURE_SCREENS"])
+        let screens = try CaptureScreen.named(ProcessInfo.processInfo.environment["CAPTURE_SCREENS"])
         try FileManager.default.createDirectory(at: directory.appending(path: "jpg"), withIntermediateDirectories: true)
         UIView.setAnimationsEnabled(false)
         let window = try await keyWindow()
-        switch ProcessInfo.processInfo.environment["STARTER_CAPTURE_APPEARANCE"] {
+        switch ProcessInfo.processInfo.environment["CAPTURE_APPEARANCE"] {
         case "light": window.overrideUserInterfaceStyle = .light
         case "dark": window.overrideUserInterfaceStyle = .dark
         default: throw CaptureError("invalid capture appearance")
         }
         var shown = appeared.stream.makeAsyncIterator()
-        var blank = cleared.stream.makeAsyncIterator()
-        _ = await blank.next(isolation: #isolation)
+        _ = await shown.next(isolation: #isolation)
         let thumbnails = try await withThrowingTaskGroup(of: (String, UIImage).self) { group in
             for next in screens {
                 screen = next
@@ -84,7 +78,7 @@ struct CaptureView: View {
                 let directory = directory
                 group.addTask { (id, try await CaptureFiles.write(image, named: id, into: directory)) }
                 screen = nil
-                _ = await blank.next(isolation: #isolation)
+                _ = await shown.next(isolation: #isolation)
                 try await settle(window, screen: next)
             }
             var thumbnails: [String: UIImage] = [:]
@@ -109,29 +103,26 @@ struct CaptureView: View {
     }
 
     private func settle(_ window: UIWindow, screen: CaptureScreen) async throws {
-        var previous = try await drawnFrame(of: window, screen: screen)
-        for _ in 0..<30 {
+        var previous: Data?
+        for _ in 0..<60 {
+            let frame = drawnFrame(of: window)
+            if let frame, frame == previous { return }
+            previous = frame
             try await Task.sleep(for: .milliseconds(33))
-            let next = try await drawnFrame(of: window, screen: screen)
-            if next == previous { return }
-            previous = next
         }
         throw CaptureError("\(screen.rawValue) did not settle")
     }
 
-    private func drawnFrame(of window: UIWindow, screen: CaptureScreen) async throws -> Data {
+    private func drawnFrame(of window: UIWindow) -> Data? {
         let format = UIGraphicsImageRendererFormat()
         format.scale = window.traitCollection.displayScale
         format.opaque = true
-        for _ in 0..<30 {
-            var complete = false
-            let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
-                complete = window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
-            }
-            if complete, let data = image.cgImage?.dataProvider?.data as Data? { return data }
-            try await Task.sleep(for: .milliseconds(33))
+        var complete = false
+        let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+            complete = window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
         }
-        throw CaptureError("could not draw a complete frame for \(screen.rawValue)")
+        guard complete else { return nil }
+        return image.cgImage?.dataProvider?.data as Data?
     }
 
     private func screenshot(_ screen: CaptureScreen) async throws -> UIImage {

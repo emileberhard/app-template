@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+
+derived_data=${1:?Usage: scripts/xcodebuild DERIVED_DATA ARGUMENTS...}
+shift
+project="$(dirname "$0")/../Apple/Starter.xcodeproj"
+locked="$project/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+fetched="$derived_data/Package.resolved"
+arguments=(-quiet -project "$project" -scheme Starter -derivedDataPath "$derived_data" -onlyUsePackageVersionsFromResolvedFile)
+
+if [[ ! -f $locked ]]; then
+  rm -f "$fetched"
+elif ! cmp -s "$locked" "$fetched"; then
+  xcodebuild -resolvePackageDependencies "${arguments[@]}"
+  cp "$locked" "$fetched"
+fi
+exec xcodebuild "${arguments[@]}" -disableAutomaticPackageResolution -skipPackageUpdates COMPILER_INDEX_STORE_ENABLE=NO "$@"

@@ -8,7 +8,7 @@ else
   candidates=(/Applications/Xcode*.app/Contents/Developer)
 fi
 for developer in "${candidates[@]}"; do
-  if [[ $(plutil -extract CFBundleShortVersionString raw "$developer/../Info.plist" 2>/dev/null) == "$version" ]]; then
+  if installed=$(plutil -extract CFBundleShortVersionString raw "$developer/../Info.plist" 2>/dev/null) && [[ $installed == "$version" ]]; then
     if [[ -n ${GITHUB_ENV:-} ]]; then
       echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
     fi

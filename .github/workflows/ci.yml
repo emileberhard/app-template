@@ -8,43 +8,81 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
-  core:
+  earlier:
     runs-on: ubuntu-24.04
-    container: swift:6.4.1-noble@sha256:19cbe56bdaec1918f7cf5fdeba42b9bd55bdd8a6149c9990d0e0e3a89a127d63
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find a green run of these checks on exactly these files
+        id: find
+        if: github.run_attempt == 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAVES_SIMULATORS: ${{ !github.event.repository.private && github.event_name == 'push' }}
+          SIMULATORS_KEY: simulators-${{ hashFiles('.xcode-version') }}
+        run: |
+          run=$(scripts/passed-ci)
+          if [[ $SAVES_SIMULATORS == true ]]; then
+            saved=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$SIMULATORS_KEY&ref=refs/heads/main" --jq .total_count)
+            [[ $saved != 0 ]] || run=
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          [[ -z $run ]] || echo "::notice::Every check passed on exactly these files in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run. Rerun all jobs to check them again."
+
+  core:
+    needs: earlier
+    if: needs.earlier.outputs.run == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
     steps:
       - name: Check that a private repository names its Mac runner
         if: github.event.repository.private && vars.MAC_CI_RUNNER == ''
         run: |
           echo "::error::Set the MAC_CI_RUNNER variable to this repository's Mac runner labels as a JSON array; private repositories do not compile on billed hosted macOS."
           exit 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: swift test --package-path Core
 
   app:
-    if: ${{ !github.event.repository.private || vars.MAC_CI_RUNNER != '' }}
+    needs: earlier
+    if: ${{ needs.earlier.outputs.run == '' && (!github.event.repository.private || vars.MAC_CI_RUNNER != '') }}
     runs-on: ${{ github.event.repository.private && fromJSON(vars.MAC_CI_RUNNER) || 'xcode-27' }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
       - run: scripts/select-xcode
-      - run: xcodebuild -quiet -project Apple/Starter.xcodeproj -scheme Starter -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath "${{ runner.temp }}/build-${{ github.run_id }}-${{ github.run_attempt }}" -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build
+      - run: scripts/xcodebuild "$RUNNER_TEMP/build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" build -configuration Release -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO
       - name: Remove build output
         if: always()
-        run: rm -rf "${{ runner.temp }}/build-${{ github.run_id }}-${{ github.run_attempt }}"
+        run: rm -rf "$RUNNER_TEMP/build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 
   capture:
-    if: ${{ !github.event.repository.private || vars.MAC_CI_RUNNER != '' }}
+    needs: earlier
+    if: ${{ needs.earlier.outputs.run == '' && (!github.event.repository.private || vars.MAC_CI_RUNNER != '') }}
     runs-on: ${{ github.event.repository.private && fromJSON(vars.MAC_CI_RUNNER) || 'xcode-27' }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
       - run: scripts/select-xcode
       - name: Restore main's settled simulators
         id: simulators
@@ -57,7 +95,20 @@ jobs:
           key: &simulators-key simulators-${{ hashFiles('.xcode-version') }}
       - run: killall -9 com.apple.CoreSimulator.CoreSimulatorService || true
         if: runner.environment == 'github-hosted'
-      - run: Apple/AppStore/capture app-store ${{ runner.environment == 'github-hosted' && '--keep-simulators' || '' }}
+      - run: Apple/AppStore/capture app-store
+      - name: Name the screenshots after the files they show
+        id: tree
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "hash=$tree" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-store-screenshots-${{ steps.tree.outputs.hash }}
+          path: .local/screenshots
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
       - name: Save the settled simulators for later runs
         if: runner.environment == 'github-hosted' && github.event_name == 'push' && steps.simulators.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -68,10 +119,15 @@ jobs:
         if: always()
         run: rm -rf .local
 
-  release-tools:
+  scripts:
+    needs: earlier
+    if: needs.earlier.outputs.run == ''
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          persist-credentials: false
-      - run: python3 -m unittest discover -s scripts/tests -v
+          version: '0.13.6'
+          enable-cache: false
+      - run: scripts/check

@@ -7,8 +7,11 @@ default:
 test:
     swift test --package-path Core
 
+check-scripts:
+    scripts/check
+
 build:
-    xcodebuild -quiet -project Apple/Starter.xcodeproj -scheme Starter -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath .local/build -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build
+    scripts/xcodebuild .local/build build -configuration Debug -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO
 
 screenshots:
     Apple/AppStore/capture app-store
