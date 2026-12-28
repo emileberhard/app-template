@@ -27,9 +27,9 @@
   An entitlement check alone missed an invalid Sentry signature during Pingo's
   migration. Removing signatures instead leaves nested code unsigned before
   app signing, so it is not the shared signing path.
-- **Hosted release runners.** Signing and uploads run on GitHub's macOS
-  runners. A private repository compiles CI on its own Mac runner to save
-  billed minutes, and fails rather than fall back to them.
+- **Runners by visibility.** A public repository builds, signs and uploads on
+  GitHub's runners. A private one uses its own Mac runner for all of it, to
+  avoid billed minutes, and fails rather than fall back to them.
 - **One Xcode pin.** `.xcode-version` names the Xcode for local recipes, CI and
   the release. `select-xcode` fails where it is missing, so nothing passes on a
   different compiler from the release's, and the justfile exports the

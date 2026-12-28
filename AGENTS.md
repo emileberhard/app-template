@@ -68,9 +68,11 @@ extension's real host and performance on a device.
 
 ## CI and release
 
-A private repository compiles CI on its own Mac runner, named by the
-`MAC_CI_RUNNER` variable as a JSON label array, and fails without it, because
-hosted macOS minutes are billed. The release always runs hosted. CI reuses successful checks on an identical
+GitHub bills hosted runners for private repositories. A private repository
+therefore builds and releases on its own Mac runner, named by the
+`MAC_CI_RUNNER` variable as a JSON label array, and fails without it. Its Linux
+jobs use the label in `LINUX_CI_RUNNER` when that is set. `SIGNING_KEYCHAIN_SETUP`
+is a command that unlocks a Mac's signing keychain before the export. CI reuses successful checks on an identical
 Git tree from this repository. Releases use the same screenshots, kept for
 seven days. Rerun all CI jobs on main to refresh them.
 

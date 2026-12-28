@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   earlier:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && vars.LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       actions: read
@@ -48,7 +48,7 @@ jobs:
   core:
     needs: earlier
     if: needs.earlier.outputs.run == ''
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && vars.LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
     steps:
@@ -122,7 +122,7 @@ jobs:
   scripts:
     needs: earlier
     if: needs.earlier.outputs.run == ''
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && vars.LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - *checkout

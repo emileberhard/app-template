@@ -13,7 +13,7 @@ defaults:
 
 jobs:
   admit:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && vars.LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 70
     permissions:
       actions: read
@@ -71,7 +71,7 @@ jobs:
 
   testflight:
     needs: admit
-    runs-on: xcode-27
+    runs-on: ${{ github.event.repository.private && fromJSON(vars.MAC_CI_RUNNER) || 'xcode-27' }}
     environment: testflight
     concurrency: testflight
     timeout-minutes: 60
@@ -127,6 +127,12 @@ jobs:
 
       # Apps with a server wait here for the deployed server to run this version, as Lykta does.
 
+      - name: Unlock this Mac's signing keychain
+        if: vars.SIGNING_KEYCHAIN_SETUP != '' && steps.earlier.outputs.uploaded != 'true'
+        env:
+          SIGNING_KEYCHAIN_SETUP: ${{ vars.SIGNING_KEYCHAIN_SETUP }}
+        run: bash -c "$SIGNING_KEYCHAIN_SETUP"
+
       - name: Export and check the entitlements
         if: steps.earlier.outputs.uploaded != 'true'
         run: |
@@ -158,7 +164,7 @@ jobs:
 
   testflight-review:
     needs: [admit, testflight]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && vars.LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     environment: testflight
     timeout-minutes: 45
     env: *store
@@ -176,7 +182,7 @@ jobs:
 
   app-store:
     needs: [admit, testflight]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && vars.LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     environment: testflight
     concurrency: app-store
     timeout-minutes: 45
@@ -206,7 +212,7 @@ jobs:
 
   github-release:
     needs: [admit, testflight]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.private && vars.LINUX_CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: write
