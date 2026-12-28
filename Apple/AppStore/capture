@@ -8,9 +8,8 @@ import re
 import shutil
 import signal
 import subprocess
-import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / ".local" / "simulator-build"
 APP = BUILD / "Build/Products/Debug-iphonesimulator/Starter.app"
 PREVIEWS = ROOT / ".local" / "ui-previews"
+SCREENSHOTS = ROOT / ".local" / "screenshots"
 APP_STORE_SCREENS = ["days-left"]
 RESOLVED = ROOT / "Apple/Starter.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
 RESOLVED_COPY = BUILD / "Package.resolved"
@@ -32,27 +32,28 @@ STATUS_BAR = ["--time", datetime(2007, 1, 9, 9, 41).astimezone().isoformat(times
               "--cellularMode", "active", "--cellularBars", "4", "--batteryState", "charged", "--batteryLevel", "100"]
 
 
-def run(*args, timeout=None):
-    return subprocess.run([str(arg) for arg in args], check=True, text=True, capture_output=True, timeout=timeout).stdout.strip()
+class DeadlineExpired(Exception):
+    pass
 
 
-def attempt(*args):
-    try:
-        subprocess.run([str(arg) for arg in args], capture_output=True, timeout=5)
-    except subprocess.TimeoutExpired:
-        print(f"{' '.join(map(str, args))} did not finish within 5 seconds", file=sys.stderr, flush=True)
+def run(*args):
+    return subprocess.run([str(arg) for arg in args], check=True, text=True, capture_output=True).stdout.strip()
 
 
 def cancel(signum, frame):
     raise SystemExit(128 + signum)
 
 
-def latest_runtime(devices):
+def expire(signum, frame):
+    raise DeadlineExpired
+
+
+def latest_runtime(device):
     runtimes = json.loads(run("xcrun", "simctl", "list", "runtimes", "--json"))["runtimes"]
     supported = [r for r in runtimes if r["isAvailable"] and re.fullmatch(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-\d+(-\d+)*", r["identifier"])
-                 and all(any(t["name"] == device for t in r["supportedDeviceTypes"]) for device in devices)]
+                 and any(t["name"] == device for t in r["supportedDeviceTypes"])]
     if not supported:
-        raise SystemExit(f"Install an iOS simulator runtime supporting {', '.join(devices)}.")
+        raise SystemExit(f"Install an iOS simulator runtime supporting {device}.")
     return max(supported, key=lambda r: tuple(int(p) for p in r["version"].split(".")))["identifier"]
 
 
@@ -77,64 +78,39 @@ def capture(udid, bundle, output, screens, appearance, timeout):
     env = {**os.environ, "SIMCTL_CHILD_STARTER_CAPTURE": str(output),
            "SIMCTL_CHILD_STARTER_CAPTURE_APPEARANCE": appearance}
     if screens:
-        env["SIMCTL_CHILD_STARTER_CAPTURE_SCREENS"] = ",".join(screens)
-    launch = ["xcrun", "simctl", "launch", "--terminate-running-process", "--console-pty", udid, bundle, *LOCALE]
-    ready = output / "ready"
-    console = output / "console.log"
-    deadline = time.monotonic() + timeout
-    expired = False
+        env["SIMCTL_CHILD_STARTER_CAPTURE_SCREENS"] = ",".join(dict.fromkeys(screens))
+    ready, manifest, console = output / "ready", output / "manifest.json", output / "console.log"
     app = None
+    failure = "exited before finishing"
+    run("xcrun", "simctl", "install", udid, APP)
+    run("xcrun", "simctl", "ui", udid, "appearance", appearance)
+    signal.alarm(timeout)
     try:
-        run("xcrun", "simctl", "status_bar", udid, "override", *STATUS_BAR, timeout=max(0.001, deadline - time.monotonic()))
         with open(console, "w") as log:
-            app = subprocess.Popen(launch, stdout=log, stderr=subprocess.STDOUT, env=env)
-            while app.poll() is None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(launch, timeout)
-                if ready.exists():
-                    screen = ready.read_text().strip()
-                    ready.unlink()
-                    if not screen or Path(screen).name != screen:
-                        raise RuntimeError(f"Invalid screen ID from app: {screen!r}")
-                    shot = output / f".{screen}.png"
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise subprocess.TimeoutExpired(launch, timeout)
-                    run("xcrun", "simctl", "io", udid, "screenshot", "--mask=black", shot, timeout=remaining)
-                    shot.rename(output / f"{screen}.png")
-                else:
-                    time.sleep(min(0.02, remaining))
-    except subprocess.TimeoutExpired:
-        expired = True
+            run("xcrun", "simctl", "status_bar", udid, "override", *STATUS_BAR)
+            app = subprocess.Popen(["xcrun", "simctl", "launch", "--terminate-running-process", "--console-pty", udid, bundle, *LOCALE],
+                                   stdout=log, stderr=subprocess.STDOUT, env=env)
+        while app.poll() is None:
+            if not ready.exists():
+                time.sleep(0.02)
+                continue
+            screen = ready.read_text()
+            ready.unlink()
+            shot = output / f".{screen}.png"
+            run("xcrun", "simctl", "io", udid, "screenshot", "--mask=black", shot)
+            shot.rename(output / f"{screen}.png")
+        if app.returncode == 0 and manifest.exists():
+            return json.loads(manifest.read_text())
+    except DeadlineExpired:
+        failure = f"exceeded the {timeout}-second deadline"
     finally:
-        if expired or app is None or app.poll() != 0 or not (output / "manifest.json").exists():
-            attempt("xcrun", "simctl", "terminate", udid, bundle)
-            if app is not None and app.poll() is None:
-                app.terminate()
-                try:
-                    app.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    app.kill()
-                    app.wait()
-    manifest = output / "manifest.json"
-    if expired or app is None or app.returncode != 0 or not manifest.exists():
-        reason = f"exceeded the {timeout}-second deadline" if expired else "exited before finishing"
-        raise SystemExit(f"The app {reason}:\n{console.read_text() if console.exists() else ''}")
-    return json.loads(manifest.read_text())
-
-
-@contextmanager
-def preview_state(udid, appearance):
-    previous = run("xcrun", "simctl", "ui", udid, "appearance")
-    if previous not in ("light", "dark"):
-        raise RuntimeError(f"Could not read simulator appearance: {previous}")
-    try:
-        run("xcrun", "simctl", "ui", udid, "appearance", appearance)
-        yield
-    finally:
-        attempt("xcrun", "simctl", "status_bar", udid, "clear")
-        run("xcrun", "simctl", "ui", udid, "appearance", previous)
+        signal.alarm(0)
+        if app and app.returncode != 0:
+            with suppress(subprocess.TimeoutExpired):
+                subprocess.run(["xcrun", "simctl", "terminate", udid, bundle], capture_output=True, timeout=5)
+            app.kill()
+            app.wait()
+    raise SystemExit(f"The app {failure}:\n{console.read_text()}")
 
 
 @contextmanager
@@ -157,7 +133,7 @@ def recorded_simulator(record):
 def warm_simulator(device):
     with locked_simulator_record(device) as record:
         udid, runtime, state = recorded_simulator(record)
-        latest = latest_runtime([device])
+        latest = latest_runtime(device)
         if state is not None and runtime != latest:
             if state == "Booted":
                 run("xcrun", "simctl", "shutdown", udid)
@@ -176,9 +152,7 @@ def previews(screens, appearance, device):
     bundle = build()
     built = time.monotonic()
     with warm_simulator(PREVIEW_DEVICES[device]) as udid:
-        run("xcrun", "simctl", "install", udid, APP)
-        with preview_state(udid, appearance):
-            ids = capture(udid, bundle, PREVIEWS, screens, appearance=appearance, timeout=90)
+        ids = capture(udid, bundle, PREVIEWS, screens, appearance, timeout=90)
     print(json.dumps({
         "sheet": str(PREVIEWS / "sheet.jpg"),
         "screens": [{"id": id, "png": str(PREVIEWS / f"{id}.png"), "jpg": str(PREVIEWS / "jpg" / f"{id}.jpg")}
@@ -189,7 +163,7 @@ def previews(screens, appearance, device):
 
 def stop():
     stopped = []
-    for device in PREVIEW_DEVICES.values():
+    for device in {*PREVIEW_DEVICES.values(), *APP_STORE_DISPLAYS.values()}:
         with locked_simulator_record(device) as record:
             udid, _, state = recorded_simulator(record)
             if state == "Booted":
@@ -198,64 +172,31 @@ def stop():
     print(json.dumps({"stopped": stopped}))
 
 
-@contextmanager
-def fresh_simulator(device, runtime):
-    udid = run("xcrun", "simctl", "create", "Starter Screenshots", device, runtime)
-    try:
-        run("xcrun", "simctl", "bootstatus", udid, "-b")
-        yield udid
-    finally:
-        deletion = subprocess.run(["xcrun", "simctl", "delete", udid], capture_output=True)
-        if deletion.returncode:
-            raise RuntimeError(f"Could not delete screenshot simulator {udid}: {deletion.stderr.decode()}")
-
-
-@contextmanager
-def kept_simulator(device):
-    with warm_simulator(device) as udid:
-        try:
-            yield udid
-        except BaseException:
-            attempt("xcrun", "simctl", "shutdown", udid)
-            raise
-        else:
-            run("xcrun", "simctl", "shutdown", udid)
-
-
-def app_store(keep_simulators):
+def app_store():
     started = time.monotonic()
-    runtime = latest_runtime(list(APP_STORE_DISPLAYS.values()))
     bundle = build()
     seconds = {"build": round(time.monotonic() - started, 1)}
-    for display, device in APP_STORE_DISPLAYS.items():
-        booting = time.monotonic()
-        with kept_simulator(device) if keep_simulators else fresh_simulator(device, runtime) as udid:
-            installing = time.monotonic()
-            run("xcrun", "simctl", "install", udid, APP)
-            capturing = time.monotonic()
-            run("xcrun", "simctl", "ui", udid, "appearance", "light")
-            capture(udid, bundle, ROOT / ".local/screenshot-captures" / display, APP_STORE_SCREENS, appearance="light", timeout=600)
-            seconds[display] = {"boot": round(installing - booting, 1), "install": round(capturing - installing, 1),
-                                "capture": round(time.monotonic() - capturing, 1)}
     slides = []
-    for display in APP_STORE_DISPLAYS:
-        directory = ROOT / ".local/screenshots" / display
-        shutil.rmtree(directory, ignore_errors=True)
-        directory.mkdir(parents=True)
+    shutil.rmtree(SCREENSHOTS, ignore_errors=True)
+    for display, device in APP_STORE_DISPLAYS.items():
+        began = time.monotonic()
+        captured = ROOT / ".local/screenshot-captures" / display
+        with warm_simulator(device) as udid:
+            capture(udid, bundle, captured, APP_STORE_SCREENS, "light", timeout=600)
+            run("xcrun", "simctl", "shutdown", udid)
+        (SCREENSHOTS / display).mkdir(parents=True)
         for position, screen in enumerate(APP_STORE_SCREENS, start=1):
-            slide = directory / f"{position:02}-{screen}.png"
-            shutil.copyfile(ROOT / ".local/screenshot-captures" / display / f"{screen}.png", slide)
+            slide = SCREENSHOTS / display / f"{position:02}-{screen}.png"
+            shutil.copyfile(captured / f"{screen}.png", slide)
             slides.append(str(slide))
-    seconds["total"] = round(time.monotonic() - started, 1)
+        seconds[display] = round(time.monotonic() - began, 1)
     print(json.dumps({"slides": slides, "seconds": seconds}, indent=2))
 
 
 def main():
     parser = argparse.ArgumentParser(description="Capture the app's screens from the app itself in the iOS Simulator.")
     commands = parser.add_subparsers(dest="command", required=True)
-    app_store_parser = commands.add_parser(
-        "app-store", help="capture the App Store slides into .local/screenshots on fresh simulators")
-    app_store_parser.add_argument("--keep-simulators", action="store_true", help="reuse the shared preview simulators and shut them down afterwards, as CI does")
+    commands.add_parser("app-store", help="capture the App Store slides into .local/screenshots, shutting each shared simulator down afterwards")
     previews_parser = commands.add_parser(
         "previews", help="capture screens into .local/ui-previews in the warm simulator this Mac's apps share")
     previews_parser.add_argument("--appearance", choices=("light", "dark"), default="dark")
@@ -264,7 +205,7 @@ def main():
     commands.add_parser("stop", help="shut down the shared warm simulators")
     args = parser.parse_args()
     if args.command == "app-store":
-        app_store(args.keep_simulators)
+        app_store()
     elif args.command == "previews":
         previews(args.screens, args.appearance, args.device)
     else:
@@ -273,6 +214,7 @@ def main():
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, cancel)
+    signal.signal(signal.SIGALRM, expire)
     try:
         main()
     except subprocess.CalledProcessError as error:

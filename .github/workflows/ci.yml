@@ -57,16 +57,18 @@ jobs:
           key: &simulators-key simulators-${{ hashFiles('.xcode-version') }}
       - run: killall -9 com.apple.CoreSimulator.CoreSimulatorService || true
         if: runner.environment == 'github-hosted'
-      - run: Apple/AppStore/capture app-store ${{ runner.environment == 'github-hosted' && '--keep-simulators' || '' }}
+      - run: Apple/AppStore/capture app-store
       - name: Save the settled simulators for later runs
         if: runner.environment == 'github-hosted' && github.event_name == 'push' && steps.simulators.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *simulators
           key: *simulators-key
-      - name: Remove capture output
+      - name: Remove capture output and stop a simulator a failed capture left running
         if: always()
-        run: rm -rf .local
+        run: |
+          rm -rf .local
+          Apple/AppStore/capture stop
 
   release-tools:
     runs-on: ubuntu-24.04
