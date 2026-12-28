@@ -95,9 +95,10 @@
   build concurrently and never capture each other's app. A simulator per
   checkout would multiply booted simulators, each costing gigabytes of memory;
   one simulator for all device types would be recreated and cold-booted
-  whenever apps on different devices alternate. The App Store screenshots
-  still use fresh simulators deleted afterwards, so release images carry no
-  development state. Runtimes are chosen among plain iOS runtimes only; a
+  whenever apps on different devices alternate. App Store
+  screenshots use fresh simulators deleted afterwards on a Mac of your own, and
+  on hosted runners ones that only this repository's `main` has used, so release
+  images carry no development state. Runtimes are chosen among plain iOS runtimes only; a
   device-specific runtime also reports the iOS platform but cannot run other
   devices. An app that frames its slides with SwiftUI draws them through
   `ImageRenderer.render` into its own Core Graphics bitmap: on hosted runners
@@ -125,8 +126,7 @@
   deadline. Setting the appearance before the deadline starts waits out the
   settling, so it stays. Hosted CI passes `--keep-simulators`, which reuses the
   shared preview simulators that a push to main left settled in the Actions
-  cache.
-  Deleting the simulator discards its appearance and
+  cache. Deleting the simulator discards its appearance and
   status bar, so only the shared preview simulator restores them.
 - **Freshness from the incremental build.** Every round runs `xcodebuild`
   instead of skipping it on a hash of chosen source files. Such a stamp misses
