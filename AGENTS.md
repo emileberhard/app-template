@@ -19,7 +19,7 @@ capture or the release.
 | `scripts/xcodebuild` | The project, scheme and package-lock flags of every local, CI and release build |
 | `scripts/release-tag` | Which version tags may release, and their notes |
 | `scripts/sign-bundles` | Signing the archive's bundles before export and checking the export before upload |
-| `scripts/app-store-connect` | Build numbers, TestFlight and App Store preparation |
+| `scripts/app-store-connect` | Version checks, TestFlight and App Store preparation |
 | `.xcode-version`, `scripts/select-xcode` | The one Xcode that local recipes, CI and the release build with |
 
 - The app depends on Core, never the reverse. Another client, such as Android,
@@ -63,13 +63,16 @@ extension's real host and performance on a device.
   whose live version shows screenshots in another group, such as
   `IPHONE_DYNAMIC_ISLAND_LARGE_PROFILE`, captures that group instead of leaving
   it stale.
+- Store captures shut down each shared simulator under its lock.
 - Keep a warm round within seconds; the JSON splits it into build and capture.
 
 ## CI and release
 
 A private repository compiles CI on its own Mac runner, named by the
 `MAC_CI_RUNNER` variable as a JSON label array, and fails without it, because
-hosted macOS minutes are billed. The release always runs hosted.
+hosted macOS minutes are billed. The release always runs hosted. CI reuses successful checks on an identical
+Git tree from this repository. Releases use the same screenshots, kept for
+seven days. Rerun all CI jobs on main to refresh them.
 
 To release, push an annotated `MAJOR.MINOR.PATCH` tag, higher than every other
 version tag, on a commit that a push to `main` ended on. Its message is a
@@ -85,11 +88,11 @@ the app has a release.
 - The first App Review submission and every App Store release stay manual.
 - A version waiting for or in review is never withdrawn. The newer tag's
   `app-store` job ends with a notice; rerun it once that version is released.
-- After a transient failure, rerun only the failed jobs, in the tag's own run,
+- After a transient failure, rerun the failed jobs, in the tag's own run,
   and only while that tag is still the newest version. A fix ships as the next
   patch.
-- The upload fence reads the `testflight` job and its `Upload to TestFlight`
-  step by name, so rename them there too.
+- The iOS build number is the commit count at the tag. A full rerun checks
+  for that exact version and build before archiving again.
 - A server deploys from a job on its own machine's runner, and the upload waits
   for its version where `release.yml` marks the spot.
 

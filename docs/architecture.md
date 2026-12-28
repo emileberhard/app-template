@@ -103,25 +103,30 @@
   build concurrently and never capture each other's app. A simulator per
   checkout would multiply booted simulators, each costing gigabytes of memory;
   one simulator for all device types would be recreated and cold-booted
-  whenever apps on different devices alternate. App Store
-  screenshots use fresh simulators deleted afterwards on a Mac of your own, and
-  on hosted runners ones that only this repository's `main` has used, so release
-  images carry no development state. Runtimes are chosen among plain iOS runtimes only; a
+  whenever apps on different devices alternate. Runtimes are chosen among plain iOS runtimes only; a
   device-specific runtime also reports the iOS platform but cannot run other
   devices. An app that frames its slides with SwiftUI draws them through
   `ImageRenderer.render` into its own Core Graphics bitmap: on hosted runners
   `ImageRenderer.cgImage` returned fully transparent images in four of five of
   AgenTTY's CI captures.
-- **Capture beside the build.** The release's `screenshots` job needs only
-  `admit`, holds no credentials and hands its slides to `app-store` as an
-  artifact, so App Review waits for neither a capture after TestFlight nor a Mac
-  for the App Store Connect calls. It adds one hosted macOS job beside
-  `testflight` for the length of a capture.
+- **Check the same files once.** A CI run is identified by the Git tree it
+  tested, workflow and scripts included, so a merge whose result equals the pull
+  request's reuses that green run. Only a successful `ci.yml` run whose head is
+  in this repository counts, never a fork's. The three merges of 25–27 December
+  2026 each had the pull request's tree and still checked it again on `main`, for
+  9.5 to 20.5 minutes. Path filters save less and miss inputs they do not list.
+  A public repository's push to `main` still runs in full while no simulator
+  cache exists, because only `main` can save the one every branch restores.
+- **Release CI's screenshots.** CI has captured the App Store screens from the
+  tag's files before `admit` passes, so the release downloads those images
+  instead of capturing them again on a hosted Mac, which took 4 to 15 minutes per
+  release in Unpack and Mumla. `admit` stops a release whose images have expired
+  before it uploads anything; rerunning all jobs of that CI run captures them
+  again.
 - **App Store captures on the same simulators, one at a time.** `capture
   app-store` builds, then captures each display and shuts its simulator down.
   Hosted CI keeps the simulators a push to main left settled in the Actions
-  cache, because nearly all of a hosted capture is a new simulator settling;
-  the release restores no cache, so its images come from new ones. Disposable
+  cache, because nearly all of a hosted capture is a new simulator settling. Disposable
   simulators for local captures needed a second lifecycle for screens that
   come from fixtures anyway. Booting beside the build starved the build, and
   capturing both displays at once exceeded the deadline. Setting the
@@ -136,12 +141,11 @@
   differ; an app info that is no longer editable keeps its name, subtitle and
   privacy URL. Editing text in App Store Connect by hand would drift from the
   repository and be overwritten by nothing. AgenTTY carried this first.
-- **Refuse a stale version before reserving.** `numbers` runs `check-version`,
-  which rejects a version already released or below a released or uploaded
-  one, before it reserves a build number, so a wrong tag fails before any
-  upload.
-- **Manual TestFlight distribution.** An app that keeps it calls
-  `app-store-connect what-to-test` instead of `testflight`, as AgenTTY does.
+- **Check the store before archiving.** Compare numeric versions with missing
+  components set to zero. A 1.0 release rules out a 1.0.0 tag.
+- **Clean up interrupted uploads.** Track new and displaced screenshot IDs
+  across every locale. Once all workers finish, remove only unplaced images.
+  A lost reply to image creation can leave an unknown ID in the library.
 
 Record each later decision here with the alternatives it beat.
 

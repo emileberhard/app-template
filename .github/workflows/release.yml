@@ -14,7 +14,7 @@ defaults:
 jobs:
   admit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 70
     permissions:
       actions: read
       contents: read
@@ -44,7 +44,6 @@ jobs:
           echo "build=$build" >> "$GITHUB_OUTPUT"
 
       - name: Wait for CI to pass on this commit
-        timeout-minutes: 35
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -109,6 +108,8 @@ jobs:
             "$DEVELOPMENT_TEAM" "$APP_BUNDLE_ID" > Apple/Config/Local.xcconfig
           plutil -insert teamID -string "$DEVELOPMENT_TEAM" Apple/Config/ExportOptions.plist
 
+      - run: scripts/app-store-connect check-version "$VERSION"
+
       - name: Check whether an earlier attempt already uploaded this build
         id: earlier
         if: github.run_attempt > 1
@@ -148,6 +149,10 @@ jobs:
       - name: Upload to TestFlight
         if: steps.earlier.outputs.uploaded != 'true'
         run: |
+          if [[ $GITHUB_RUN_ATTEMPT -gt 1 ]]; then
+            uploaded=$(scripts/app-store-connect uploaded "$VERSION" "$BUILD_NUMBER")
+            [[ $uploaded != true ]] || exit 0
+          fi
           xcrun altool --upload-app --type ios --file "$RUNNER_TEMP/export/Starter.ipa" \
             --api-key "$APP_STORE_CONNECT_KEY_ID" --api-issuer "$APP_STORE_CONNECT_ISSUER_ID" --p8-file-path "$APP_STORE_CONNECT_KEY_PATH"
 
@@ -215,6 +220,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ needs.admit.outputs.notes }}
         run: |
+          if gh release view "$VERSION" --json url --jq .url; then
+            exit 0
+          fi
           newest=$(scripts/release-tag newest)
           latest=()
           [[ $VERSION == "$newest" ]] || latest=(--latest=false)

@@ -3,6 +3,7 @@ import base64
 import http.client
 import json
 import os
+import queue
 import random
 import subprocess
 import sys
@@ -108,6 +109,22 @@ def wait(description, check):
     return result
 
 
+def parse(version):
+    parts = tuple(int(part) for part in version.split("."))
+    return parts + (0,) * (3 - len(parts))
+
+
+def check_version(app, version):
+    released = [v["attributes"]["versionString"] for v in get(f"apps/{app}/appStoreVersions", **{"filter[platform]": "IOS", "limit": 200})
+                if v["attributes"]["appVersionState"] in RELEASED]
+    uploaded = [v["attributes"]["version"] for v in get("preReleaseVersions", **{"filter[app]": app, "filter[platform]": "IOS", "limit": 200})]
+    if parse(version) in map(parse, released):
+        sys.exit(f"App Store version {version} is already released.")
+    newer = sorted({v for v in released + uploaded if parse(v) > parse(version)}, key=parse)
+    if newer:
+        sys.exit(f"{version} must exceed the App Store and TestFlight version {newer[-1]}.")
+
+
 def upload_states(app, version, number):
     uploads = get(f"apps/{app}/buildUploads", **{"filter[cfBundleShortVersionString]": version, "filter[cfBundleVersion]": number, "filter[platform]": "IOS"})
     return {upload["attributes"]["state"]["state"]: upload["attributes"]["state"] for upload in uploads}
@@ -195,7 +212,7 @@ def app_store(app, version, number, metadata, screenshots, notes):
 
 def claim_draft(app, draft, version, released):
     state, name = draft["attributes"]["appVersionState"], draft["attributes"]["versionString"]
-    if [int(part) for part in name.split(".")] > [int(part) for part in version.split(".")]:
+    if parse(name) > parse(version):
         sys.exit(f"App Store version {name} is newer than {version}.")
     if released and state == "READY_FOR_REVIEW":
         if name == version:
@@ -292,23 +309,29 @@ def save_localization(kind, existing, locale, fields, **parent):
 def replace_screenshots(app, version_id, root):
     library = get(f"apps/{app}/assetLibrary")["id"]
     localizations = get(f"appStoreVersions/{version_id}/appStoreVersionLocalizations")
-    placements, displaced = [], set()
-    with ThreadPoolExecutor() as pool:
-        for display in sorted(root.iterdir()):
-            images = list(pool.map(lambda slide: upload(library, slide), sorted(display.iterdir())))
-            for localization in localizations:
-                placed, replaced = place(localization["id"], images, display.name)
-                placements += placed
-                displaced |= replaced
-    for image in displaced:
-        delete_unplaced(image)
+    touched = queue.SimpleQueue()
+    placements = []
+    try:
+        with ThreadPoolExecutor() as pool:
+            for display in sorted(root.iterdir()):
+                images = list(pool.map(lambda slide: upload(library, slide, touched), sorted(display.iterdir())))
+                for localization in localizations:
+                    placements += place(localization["id"], images, display.name, touched)
+    except BaseException:
+        try:
+            delete_unplaced(touched)
+        except RequestFailed as failure:
+            log(f"Could not remove unplaced screenshots: {failure}")
+        raise
+    delete_unplaced(touched)
     return placements
 
 
-def upload(library, slide):
+def upload(library, slide, touched):
     contents = slide.read_bytes()
     image = create("appAssetLibraryImages", {"fileName": slide.name, "fileSize": len(contents), "category": "APP_SCREENSHOTS_AND_PREVIEWS"},
                    assetLibrary=link("appAssetLibraries", library))
+    touched.put(image["id"])
     for part in image["attributes"]["uploadOperations"]:
         send(part["method"], part["url"], contents[part["offset"]:part["offset"] + part["length"]],
              {header["name"]: header["value"] for header in part["requestHeaders"]})
@@ -316,27 +339,32 @@ def upload(library, slide):
     return image["id"]
 
 
-def place(localization, images, display):
+def place(localization, images, display, touched):
     group = {"placementType": "APP_SCREENSHOT", "placementGroup": display}
     parent = link("appStoreVersionLocalizations", localization)
     old = get(f"appStoreVersionLocalizations/{localization}/placements", include="image", **{f"filter[{key}]": value for key, value in group.items()})
     for placement in old:
+        touched.put(placement["relationships"]["image"]["data"]["id"])
         write("DELETE", f"appAssetLibraryPlacements/{placement['id']}")
     placements = [create("appAssetLibraryPlacements", group, image=link("appAssetLibraryImages", image), appStoreVersionLocalization=parent)["id"]
                   for image in images]
     create("appAssetLibraryPlacementOrderingRequests", {"placementGroup": display},
            orderedPlacements=[link("appAssetLibraryPlacements", placement) for placement in placements], appStoreVersionLocalization=parent)
-    return placements, {placement["relationships"]["image"]["data"]["id"] for placement in old}
+    return placements
 
 
-def delete_unplaced(image):
-    if get(f"appAssetLibraryImages/{image}/placements"):
-        return
-    try:
-        write("DELETE", f"appAssetLibraryImages/{image}")
-    except RequestFailed as failure:
-        if "ASSET_PREVIOUSLY_SUBMITTED_FOR_REVIEW" not in str(failure):
-            raise
+def delete_unplaced(touched):
+    images = set()
+    while not touched.empty():
+        images.add(touched.get_nowait())
+    for image in sorted(images):
+        placements = get(f"appAssetLibraryImages/{image}", include="placements", **{"limit[placements]": 1})
+        if not placements["relationships"]["placements"]["data"]:
+            try:
+                write("DELETE", f"appAssetLibraryImages/{image}")
+            except RequestFailed as failure:
+                if "ASSET_PREVIOUSLY_SUBMITTED_FOR_REVIEW" not in str(failure):
+                    raise
 
 
 def screenshots_ready(placements):
@@ -355,7 +383,7 @@ def main(command, *arguments):
     app = next((app["id"] for app in get("apps", **{"filter[bundleId]": bundle}) if app["attributes"]["bundleId"] == bundle), None)
     if not app:
         sys.exit(f"No app has the bundle ID {bundle}.")
-    {"uploaded": uploaded, "testflight": testflight, "app-store": app_store}[command](app, *arguments)
+    {"check-version": check_version, "uploaded": uploaded, "testflight": testflight, "app-store": app_store}[command](app, *arguments)
 
 
 if __name__ == "__main__":

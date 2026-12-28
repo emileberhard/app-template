@@ -160,6 +160,38 @@ class ReviewPolicyTests(StoreTestCase):
                 ], self.writes[-2:])
 
 
+class VersionTests(unittest.TestCase):
+    def test_version_must_be_unreleased_and_not_older_than_any_upload(self):
+        released = {"attributes": {"versionString": "2.10.0", "appVersionState": "READY_FOR_DISTRIBUTION"}}
+        short = {"attributes": {"versionString": "3.0", "appVersionState": "READY_FOR_DISTRIBUTION"}}
+        pending = draft("2.11.0", "PREPARE_FOR_SUBMISSION")
+        beta = [{"attributes": {"version": "2.10.2"}}]
+
+        def get(path, **params):
+            if path == "apps/app/appStoreVersions":
+                return [released if tag != "3.0.0" else short, pending]
+            self.assertEqual("preReleaseVersions", path)
+            self.assertEqual("app", params.get("filter[app]"))
+            return uploaded
+
+        for tag, uploaded, refusal in (
+            ("2.10.0", [], "already released"),
+            ("3.0.0", [], "already released"),
+            ("2.9.0", [], "2.10.0"),
+            ("2.9.9", beta, "2.10.2"),
+            ("2.10.1", beta, "2.10.2"),
+            ("2.10.2", beta, None),
+            ("2.10.3", beta, None),
+        ):
+            with self.subTest(tag=tag), patch.object(asc, "get", get):
+                if refusal:
+                    with self.assertRaises(SystemExit) as error:
+                        asc.check_version("app", tag)
+                    self.assertIn(refusal, str(error.exception))
+                else:
+                    asc.check_version("app", tag)
+
+
 class AppStoreTests(StoreTestCase):
     def test_a_later_version_replaces_the_screenshots_selects_the_build_and_goes_to_review(self):
         self.store({
@@ -167,7 +199,8 @@ class AppStoreTests(StoreTestCase):
             "appStoreVersions/draft/appStoreVersionLocalizations": [{"id": "english", "attributes": {"locale": "en-US"}}],
             "apps/app/assetLibrary": {"id": "library"},
             "appStoreVersionLocalizations/english/placements": [{"id": "old", "relationships": {"image": {"data": {"id": "old-image"}}}}],
-            "appAssetLibraryImages/old-image/placements": [],
+            "appAssetLibraryImages/old-image": {"relationships": {"placements": {"data": []}}},
+            "appAssetLibraryImages/new-3": {"relationships": {"placements": {"data": [{"id": "new-6"}]}}},
             "builds": iter([[], [{"id": "ready", "attributes": {"processingState": "VALID"}}]]),
             "apps/app/buildUploads": [],
             "appAssetLibraryPlacements/new-6": iter([state("PENDING"), state("ACTIVE")]),

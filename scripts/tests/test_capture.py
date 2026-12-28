@@ -14,7 +14,7 @@ loader.exec_module(capture)
 SIMULATOR = """#!/bin/bash
 echo "$2" >> "$CALLS"
 case $2 in
-  launch) out=$SIMCTL_CHILD_STARTER_CAPTURE; echo "app log"; eval "$APP" ;;
+  launch) out=$SIMCTL_CHILD_CAPTURE_DIRECTORY; echo "app log"; eval "$APP" ;;
   io) echo shot > "${@: -1}" ;;
 esac
 """

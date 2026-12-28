@@ -30,7 +30,7 @@ class PassedCI(unittest.TestCase):
             (root / "artifacts.json").write_text(json.dumps({"artifacts": artifacts}))
             for run, (path, conclusion) in runs.items():
                 (root / f"{run}.json").write_text(json.dumps({"path": path, "conclusion": conclusion}))
-            result = subprocess.run([SCRIPT], capture_output=True, text=True, cwd=SCRIPT.parent, env={
+            result = subprocess.run([SCRIPT], check=False, capture_output=True, text=True, cwd=SCRIPT.parent, env={
                 "PATH": f"{root}:{os.environ['PATH']}", "RESPONSES": str(root), "GITHUB_REPOSITORY": "owner/app"})
             self.assertEqual(result.returncode, 0, result.stderr)
             tree = subprocess.run(["git", "rev-parse", "HEAD^{tree}"], capture_output=True, text=True, check=True, cwd=SCRIPT.parent).stdout.strip()

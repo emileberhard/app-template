@@ -7,9 +7,10 @@ import platform
 import re
 import shutil
 import signal
+import sys
 import subprocess
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -34,8 +35,27 @@ class DeadlineExpired(Exception):
     pass
 
 
-def run(*args):
-    return subprocess.run([str(arg) for arg in args], check=True, text=True, capture_output=True).stdout.strip()
+def run(*args, timeout=None):
+    return subprocess.run([str(arg) for arg in args], check=True, text=True, capture_output=True, timeout=timeout).stdout.strip()
+
+
+def attempt(*args, timeout=5):
+    try:
+        run(*args, timeout=timeout)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as failure:
+        print(f"{failure} {failure.stderr or ''}", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def undone_by(*commands):
+    try:
+        yield
+    except BaseException:
+        for command in commands:
+            attempt(*command, timeout=30)
+        raise
+    for command in commands:
+        run(*command)
 
 
 def cancel(signum, frame):
@@ -71,7 +91,6 @@ def capture(udid, bundle, output, screens, appearance, timeout):
     app = None
     failure = "exited before finishing"
     run("xcrun", "simctl", "install", udid, APP)
-    run("xcrun", "simctl", "ui", udid, "appearance", appearance)
     signal.alarm(timeout)
     try:
         with open(console, "w") as log:
@@ -94,11 +113,20 @@ def capture(udid, bundle, output, screens, appearance, timeout):
     finally:
         signal.alarm(0)
         if app and app.returncode != 0:
-            with suppress(subprocess.TimeoutExpired):
-                subprocess.run(["xcrun", "simctl", "terminate", udid, bundle], capture_output=True, timeout=5)
+            attempt("xcrun", "simctl", "terminate", udid, bundle)
             app.kill()
             app.wait()
     raise SystemExit(f"The app {failure}:\n{console.read_text()}")
+
+
+@contextmanager
+def preview_state(udid, appearance):
+    previous = run("xcrun", "simctl", "ui", udid, "appearance")
+    if previous not in ("light", "dark"):
+        raise RuntimeError(f"Could not read simulator appearance: {previous}")
+    with undone_by(["xcrun", "simctl", "status_bar", udid, "clear"], ["xcrun", "simctl", "ui", udid, "appearance", previous]):
+        run("xcrun", "simctl", "ui", udid, "appearance", appearance)
+        yield
 
 
 @contextmanager
@@ -139,7 +167,7 @@ def previews(screens, appearance, device):
     started = time.monotonic()
     bundle = build()
     built = time.monotonic()
-    with warm_simulator(PREVIEW_DEVICES[device]) as udid:
+    with warm_simulator(PREVIEW_DEVICES[device]) as udid, preview_state(udid, appearance):
         ids = capture(udid, bundle, PREVIEWS, screens, appearance, timeout=90)
     print(json.dumps({
         "sheet": str(PREVIEWS / "sheet.jpg"),
@@ -160,6 +188,13 @@ def stop():
     print(json.dumps({"stopped": stopped}))
 
 
+@contextmanager
+def kept_simulator(device):
+    with warm_simulator(device) as udid:
+        with undone_by(["xcrun", "simctl", "shutdown", udid]):
+            yield udid
+
+
 def app_store():
     started = time.monotonic()
     bundle = build()
@@ -169,9 +204,8 @@ def app_store():
     for display, device in APP_STORE_DISPLAYS.items():
         began = time.monotonic()
         captured = ROOT / ".local/screenshot-captures" / display
-        with warm_simulator(device) as udid:
+        with kept_simulator(device) as udid, preview_state(udid, "light"):
             capture(udid, bundle, captured, APP_STORE_SCREENS, "light", timeout=600)
-            run("xcrun", "simctl", "shutdown", udid)
         (SCREENSHOTS / display).mkdir(parents=True)
         for position, screen in enumerate(APP_STORE_SCREENS, start=1):
             slide = SCREENSHOTS / display / f"{position:02}-{screen}.png"
