@@ -14,7 +14,7 @@ this file true as the app grows.
 | `Apple/App/` | The app target's code and assets, a synchronized folder: new files need no project edit |
 | `Apple/Config/` | `Starter.xcconfig` for build settings and identity, `entitlements.json`, `ExportOptions.plist` |
 | `Apple/AppStore/` | `capture`, which records the App Store screenshots and the UI previews from the app itself, and optional `metadata/<locale>/*.txt` store text |
-| `scripts/` | CI and release helpers: `select-xcode`, `sign-bundles` and `app-store-connect` |
+| `scripts/` | CI and release helpers: `select-xcode`, `passed-ci`, `sign-bundles` and `app-store-connect` |
 | `.xcode-version` | The Xcode that CI and the release build with |
 | `docs/architecture.md` | Goals, decisions and what is expensive to change |
 
@@ -86,12 +86,20 @@ public one compiles hosted. The release signs and uploads on hosted runners; a
 server on a machine of your own deploys from a job on that machine's runner. Builds use
 only the package versions in the committed `Package.resolved`.
 
+`earlier` runs first and skips every other CI job when a CI run of this
+repository already passed on exactly the same files, usually the pull request's
+just before its merge. `scripts/passed-ci` finds that run by the Git tree in the
+name of its screenshots artifact, kept for 7 days. A new job starts the same way,
+with `needs: earlier` and its `if`. Rerunning all jobs always checks again. A push
+to a pull request cancels the checks of its older commit.
+
 Pushing an annotated `MAJOR.MINOR.PATCH` tag on `main`, higher than every other
 version tag, releases the app. The tag message lists the user-visible changes,
 one short sentence per line; it becomes What to Test, What's New and the GitHub
 release notes.
 
-1. `admit` checks the tag and waits for CI on the same commit to pass;
+1. `admit` checks the tag, waits for CI on the same commit to pass and finds
+   the screenshots CI captured from its files, before anything is uploaded;
    `numbers` then reserves an integer above the largest first component of all
    builds and pending uploads (one to three numeric components).
 2. `testflight` uploads a new build at or above that reservation, beside any
@@ -111,9 +119,7 @@ release notes.
    marks the spot.
 3. `testflight-review` sets What to Test; when the app has external groups, it
    adds the build to them and submits it for beta review.
-4. `screenshots` needs only `admit` and holds no credentials: beside
-   `testflight`, it captures the screenshots and uploads them as an artifact.
-   `app-store`, on Linux, downloads them and prepares the App Store version with
+4. `app-store`, on Linux, downloads CI's screenshots and prepares the App Store version with
    manual release and, once the app has a release, submits it for App Review. It waits for every screenshot placement
    to become active or reach a documented parent review state; unknown states
    keep waiting, and a timeout reports the last placement states.

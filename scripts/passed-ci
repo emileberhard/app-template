@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+
+tree=$(git rev-parse 'HEAD^{tree}')
+runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="app-store-screenshots-$tree" -F per_page=100 \
+  --jq '.artifacts[] | select(.expired | not) | .workflow_run | select(.head_repository_id == .repository_id) | .id')
+for run in $runs; do
+  result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '"\(.path) \(.conclusion)"')
+  if [[ $result == ".github/workflows/ci.yml success" ]]; then
+    echo "$run"
+    exit 0
+  fi
+done

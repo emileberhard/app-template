@@ -13,7 +13,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  earlier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find a green run of these checks on exactly these files
+        id: find
+        if: github.run_attempt == 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAVES_SIMULATORS: ${{ !github.event.repository.private && github.event_name == 'push' }}
+          SIMULATORS_KEY: simulators-${{ hashFiles('.xcode-version') }}
+        run: |
+          run=$(scripts/passed-ci)
+          if [[ $SAVES_SIMULATORS == true ]]; then
+            saved=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$SIMULATORS_KEY&ref=refs/heads/main" --jq .total_count)
+            [[ $saved != 0 ]] || run=
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          [[ -z $run ]] || echo "::notice::Every check passed on exactly these files in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run. Rerun all jobs to check them again."
+
   core:
+    needs: earlier
+    if: needs.earlier.outputs.run == ''
     runs-on: ubuntu-24.04
     container: swift:6.4.1-noble@sha256:19cbe56bdaec1918f7cf5fdeba42b9bd55bdd8a6149c9990d0e0e3a89a127d63
     steps:
@@ -28,7 +58,8 @@ jobs:
       - run: swift test --package-path Core
 
   app:
-    if: ${{ !github.event.repository.private || vars.MAC_CI_RUNNER != '' }}
+    needs: earlier
+    if: ${{ needs.earlier.outputs.run == '' && (!github.event.repository.private || vars.MAC_CI_RUNNER != '') }}
     runs-on: ${{ github.event.repository.private && fromJSON(vars.MAC_CI_RUNNER) || 'xcode-27' }}
     timeout-minutes: 30
     steps:
@@ -42,7 +73,8 @@ jobs:
         run: rm -rf "${{ runner.temp }}/build-${{ github.run_id }}-${{ github.run_attempt }}"
 
   capture:
-    if: ${{ !github.event.repository.private || vars.MAC_CI_RUNNER != '' }}
+    needs: earlier
+    if: ${{ needs.earlier.outputs.run == '' && (!github.event.repository.private || vars.MAC_CI_RUNNER != '') }}
     runs-on: ${{ github.event.repository.private && fromJSON(vars.MAC_CI_RUNNER) || 'xcode-27' }}
     timeout-minutes: 30
     steps:
@@ -62,6 +94,17 @@ jobs:
       - run: killall -9 com.apple.CoreSimulator.CoreSimulatorService || true
         if: runner.environment == 'github-hosted'
       - run: Apple/AppStore/capture app-store ${{ runner.environment == 'github-hosted' && '--keep-simulators' || '' }}
+      - name: Name the screenshots after the files they show
+        id: tree
+        run: echo "hash=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-store-screenshots-${{ steps.tree.outputs.hash }}
+          path: .local/screenshots
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
       - name: Save the settled simulators for later runs
         if: runner.environment == 'github-hosted' && github.event_name == 'push' && steps.simulators.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -73,6 +116,8 @@ jobs:
         run: rm -rf .local
 
   release-tools:
+    needs: earlier
+    if: needs.earlier.outputs.run == ''
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

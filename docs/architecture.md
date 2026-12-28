@@ -103,11 +103,20 @@
   `ImageRenderer.render` into its own Core Graphics bitmap: on hosted runners
   `ImageRenderer.cgImage` returned fully transparent images in four of five of
   AgenTTY's CI captures.
-- **Capture beside the build.** The release's `screenshots` job needs only
-  `admit`, holds no credentials and hands its slides to `app-store` as an
-  artifact, so App Review waits for neither a capture after TestFlight nor a Mac
-  for the App Store Connect calls. It adds one hosted macOS job beside
-  `testflight` for the length of a capture.
+- **Check the same files once.** A CI run is identified by the Git tree it
+  tested, workflow and scripts included, so a merge whose result equals the pull
+  request's reuses that green run. Only a successful `ci.yml` run whose head is
+  in this repository counts, never a fork's. The three merges of 25–27 December
+  2026 each had the pull request's tree and still checked it again on `main`, for
+  9.5 to 20.5 minutes. Path filters save less and miss inputs they do not list.
+  A public repository's push to `main` still runs in full while no simulator
+  cache exists, because only `main` can save the one every branch restores.
+- **Release CI's screenshots.** CI has captured the App Store screens from the
+  tag's files before `admit` passes, so the release downloads those images
+  instead of capturing them again on a hosted Mac, which took 4 to 15 minutes per
+  release in Unpack and Mumla. `admit` stops a release whose images have expired
+  before it uploads anything; rerunning all jobs of that CI run captures them
+  again.
 - **One fresh simulator at a time.** `capture app-store` builds, then
   creates, boots, installs and captures each display in turn, and prints each
   phase's seconds. On hosted runners nearly all of a capture is the new
@@ -116,7 +125,7 @@
   deadline. Setting the appearance before the deadline starts waits out the
   settling, so it stays. Hosted CI passes `--keep-simulators`, which reuses the
   shared preview simulators that a push to main left settled in the Actions
-  cache; the release restores no cache and keeps new simulators.
+  cache.
   Deleting the simulator discards its appearance and
   status bar, so only the shared preview simulator restores them.
 - **Freshness from the incremental build.** Every round runs `xcodebuild`
