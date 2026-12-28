@@ -37,9 +37,9 @@ this file true as the app grows.
 |---|---|
 | `just` | List the recipes |
 | `just test` | Test Core |
-| `python3 -m unittest discover -s scripts/tests -v` | Check release decisions and outgoing App Store Connect requests offline |
+| `python3 -m unittest discover -s scripts/tests` | Check the release's App Store Connect requests and the capture driver offline |
 | `just build` | Compile the app for iOS without signing |
-| `just screenshots` | Capture the App Store screenshots into `.local/screenshots/` and print JSON naming them with each phase's seconds |
+| `just screenshots` | Capture the App Store screenshots into `.local/screenshots/` on the shared simulators, then shut them down |
 | `just ui-previews [--appearance light|dark] [--device iphone|ipad] [screen…]` | Render the app's screens, all by default, into `.local/ui-previews/` |
 | `just ui-previews-stop` | Shut down the warm simulators when the UI work ends |
 
@@ -51,8 +51,8 @@ under its lock and takes real Simulator screenshots. It prints JSON naming `shee
 JPEG, and the seconds spent building and capturing. Read every screen of the
 sheet after each change; open a PNG only for detail. Pass screen IDs to select
 a subset, or `--appearance light` to change the default dark appearance. App
-Store captures use light. The driver pins the status bar and restores the
-simulator appearance after capture.
+Store captures use light. The driver sets the appearance and pins the status
+bar on every run.
 
 - `CaptureScreen` in `Apple/App/Capture.swift` is the one catalog of screens.
   Give every main screen and state its case as it lands, such as empty, loaded
@@ -91,22 +91,15 @@ version tag, releases the app. The tag message lists the user-visible changes,
 one short sentence per line; it becomes What to Test, What's New and the GitHub
 release notes.
 
-1. `admit` checks the tag and waits for CI on the same commit to pass;
-   `numbers` then reserves an integer above the largest first component of all
-   builds and pending uploads (one to three numeric components).
-2. `testflight` uploads a new build at or above that reservation, beside any
-   older build of the same version. After an earlier attempt began uploading,
-   it waits up to 15 minutes for that attempt's build, at or above the
-   reservation and with its full build number, and fails if none appears. It archives unsigned with
-   the tag as `MARKETING_VERSION` and that `CURRENT_PROJECT_VERSION`, ad-hoc signs each
-   embedded framework deepest first, then each app bundle with its entitlements,
-   exports once through Xcode cloud signing without renumbering (retrying
-   once when Apple drops the connection), checks the
-   exported entitlements and every framework's distribution signature, and
-   uploads exactly that export with `altool`. An
-   existing build skips archiving, signing and uploading. Its build-number
-   output makes both following App Store Connect jobs select that exact upload,
-   including on retries.
+1. `admit` checks the tag, waits for CI on the same commit to pass and numbers
+   the build by the commits behind it.
+2. `testflight` archives unsigned with the tag as `MARKETING_VERSION` and that
+   number as `CURRENT_PROJECT_VERSION`, ad-hoc signs each embedded framework
+   deepest first, then each app bundle with its entitlements, exports once
+   through Xcode cloud signing without renumbering (retrying once when Apple
+   drops the connection), checks the exported entitlements and every
+   framework's distribution signature, and uploads exactly that export with
+   `altool`. A rerun skips all of it when Apple already has this build.
    An app with a server waits for its deployed version where `release.yml`
    marks the spot.
 3. `testflight-review` sets What to Test; when the app has external groups, it
@@ -114,9 +107,7 @@ release notes.
 4. `screenshots` needs only `admit` and holds no credentials: beside
    `testflight`, it captures the screenshots and uploads them as an artifact.
    `app-store`, on Linux, downloads them and prepares the App Store version with
-   manual release and, once the app has a release, submits it for App Review. It waits for every screenshot placement
-   to become active or reach a documented parent review state; unknown states
-   keep waiting, and a timeout reports the last placement states.
+   manual release and, once the app has a release, submits it for App Review.
    A version waiting for or in review is never withdrawn: preparation of the
    newer tag stays pending with a notice until that version is released.
 5. `github-release` publishes the release and marks it Latest only when its
