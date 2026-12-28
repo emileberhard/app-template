@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 API = "https://api.appstoreconnect.apple.com/v1/"
@@ -217,21 +218,22 @@ def wait(description, check):
     return result
 
 
-def uploaded_build_numbers(app, version):
+def builds_uploaded_since(app, version, started):
     builds = api("GET", "builds", **{"filter[app]": app, "filter[preReleaseVersion.version]": version,
-                 "filter[preReleaseVersion.platform]": "IOS", "fields[builds]": "version", "limit": 200})
+                 "filter[preReleaseVersion.platform]": "IOS", "fields[builds]": "version,uploadedDate", "limit": 200})
     uploads = api("GET", f"apps/{app}/buildUploads", **{"filter[cfBundleShortVersionString]": version, "filter[platform]": "IOS",
-                  "fields[buildUploads]": "cfBundleVersion,state", "limit": 200})
-    return [b["attributes"]["version"] for b in builds] + [u["attributes"]["cfBundleVersion"] for u in uploads
-                                                           if u["attributes"]["state"]["state"] in {"PROCESSING", "COMPLETE"}]
+                  "fields[buildUploads]": "cfBundleVersion,createdDate,state", "limit": 200})
+    dated = [(b["attributes"]["version"], b["attributes"]["uploadedDate"]) for b in builds] + [
+        (u["attributes"]["cfBundleVersion"], u["attributes"]["createdDate"]) for u in uploads
+        if u["attributes"]["state"]["state"] in {"PROCESSING", "COMPLETE"}]
+    return [number for number, date in dated if datetime.fromisoformat(date) >= started]
 
 
-def reserve_build(app, version, reserved, fenced):
-    if not fenced:
-        return max(next_build_number(app), int(reserved)), False
+def select_build(app, version, upload_started):
+    if not upload_started:
+        return next_build_number(app), False
     deadline = time.monotonic() + 15 * 60
-    while not (numbers := [number for number in uploaded_build_numbers(app, version)
-                           if build_components(number) >= build_components(reserved)]):
+    while not (numbers := builds_uploaded_since(app, version, datetime.fromisoformat(upload_started))):
         if time.monotonic() >= deadline:
             sys.exit(f"An earlier attempt started uploading {version}, but App Store Connect shows no build for it after 15 minutes. Inspect App Store Connect; do not upload again blindly.")
         time.sleep(20)
@@ -455,19 +457,11 @@ def main(command, *arguments):
     if missing:
         sys.exit(f"Set {', '.join(missing)}.")
     app = releasing_app(os.environ["APP_BUNDLE_ID"])
-    if command == "next-build-number":
-        print(next_build_number(app))
-        return
     if command == "check-version":
         check_version(app, arguments[0])
         return
     if command == "build-number":
-        version, reserved, fence = arguments
-        if fence not in {"fenced", "open"}:
-            sys.exit("The upload fence must be fenced or open.")
-        if not reserved.isdigit():
-            sys.exit("The reserved build number must be an integer.")
-        number, uploaded = reserve_build(app, version, reserved, fence == "fenced")
+        number, uploaded = select_build(app, *arguments)
         print(number, "uploaded" if uploaded else "new")
         return
     version, number, *paths = arguments
@@ -481,9 +475,9 @@ def main(command, *arguments):
 
 
 if __name__ == "__main__":
-    counts = {"next-build-number": 2, "check-version": 3, "build-number": 5, "what-to-test": 5, "testflight": 5, "app-store": 7}
+    counts = {"check-version": 3, "build-number": 4, "what-to-test": 5, "testflight": 5, "app-store": 7}
     if len(sys.argv) != counts.get(sys.argv[1] if len(sys.argv) > 1 else "", 0):
-        sys.exit("Usage: scripts/app-store-connect next-build-number\n       scripts/app-store-connect check-version VERSION\n       scripts/app-store-connect build-number VERSION RESERVED fenced|open\n       scripts/app-store-connect what-to-test VERSION BUILD NOTES\n       scripts/app-store-connect testflight VERSION BUILD NOTES\n       scripts/app-store-connect app-store VERSION BUILD METADATA SCREENSHOTS NOTES")
+        sys.exit("Usage: scripts/app-store-connect check-version VERSION\n       scripts/app-store-connect build-number VERSION UPLOAD_STARTED_AT|''\n       scripts/app-store-connect what-to-test VERSION BUILD NOTES\n       scripts/app-store-connect testflight VERSION BUILD NOTES\n       scripts/app-store-connect app-store VERSION BUILD METADATA SCREENSHOTS NOTES")
     try:
         main(*sys.argv[1:])
     except RequestFailed as failure:

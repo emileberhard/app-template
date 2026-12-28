@@ -48,20 +48,17 @@ jobs:
             sleep 10
           done
 
-  numbers:
+  check-version:
     needs: admit
     runs-on: ubuntu-24.04
     environment: testflight
     timeout-minutes: 10
-    outputs:
-      build: ${{ steps.reserve.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Reserve the next global build number
-        id: reserve
+      - name: Refuse a version Apple already has
         env:
           VERSION: ${{ github.ref_name }}
           APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
@@ -73,14 +70,13 @@ jobs:
           umask 077
           printf '%s' "$APP_STORE_CONNECT_KEY" > "$APP_STORE_CONNECT_KEY_PATH"
           scripts/app-store-connect check-version "$VERSION"
-          echo "build=$(scripts/app-store-connect next-build-number)" >> "$GITHUB_OUTPUT"
 
       - name: Remove credentials
         if: always()
         run: rm -f "$RUNNER_TEMP/AuthKey.p8"
 
   testflight:
-    needs: [admit, numbers]
+    needs: [admit, check-version]
     runs-on: xcode-27
     environment: testflight
     concurrency: testflight
@@ -113,18 +109,17 @@ jobs:
           umask 077
           printf '%s' "$APP_STORE_CONNECT_KEY" > "$RUNNER_TEMP/AuthKey.p8"
 
-      - name: Check whether an earlier attempt started uploading
-        id: fence
+      - name: Find the first attempt that started uploading
+        id: upload
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          fenced=false
-          for ((attempt = 1; attempt < GITHUB_RUN_ATTEMPT; attempt++)); do
+          started=
+          for ((attempt = 1; attempt < GITHUB_RUN_ATTEMPT && ${#started} == 0; attempt++)); do
             started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$attempt/jobs" \
-              --jq '[.jobs[] | select(.name == "testflight") | .steps[] | select(.name == "Upload to TestFlight" and .conclusion != "skipped" and .started_at != null)] | length')
-            (( started == 0 )) || fenced=true
+              --jq '.jobs[] | select(.name == "testflight") | select(any(.steps[]; .name == "Upload to TestFlight" and .conclusion != "skipped" and .started_at != null)) | .started_at')
           done
-          echo "fenced=$fenced" >> "$GITHUB_OUTPUT"
+          echo "started=$started" >> "$GITHUB_OUTPUT"
 
       - name: Select the build number, or the build an earlier attempt uploaded
         id: build
@@ -133,10 +128,9 @@ jobs:
           APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
-          FENCED: ${{ steps.fence.outputs.fenced }}
-          RESERVED: ${{ needs.numbers.outputs.build }}
+          UPLOAD_STARTED: ${{ steps.upload.outputs.started }}
         run: |
-          result=$(scripts/app-store-connect build-number "$VERSION" "$RESERVED" "$([[ $FENCED == true ]] && echo fenced || echo open)")
+          result=$(scripts/app-store-connect build-number "$VERSION" "$UPLOAD_STARTED")
           read -r number state <<< "$result"
           echo "number=$number" >> "$GITHUB_OUTPUT"
           echo "uploaded=$([[ $state == uploaded ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
